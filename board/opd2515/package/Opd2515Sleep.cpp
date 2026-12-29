@@ -25,6 +25,7 @@
 #include <pexpert/pexpert.h>
 #include "Opd2515Sleep.h"
 #include "Opd2515SleepGuard.h"
+#include "Opd2515SleepHistory.h"
 #include "Opd2515SleepPlan.h"
 #include "Opd2515PmicIrq.h"
 #include "Opd2515PowerProto.h"
@@ -502,6 +503,50 @@ bool wakingTake(uint32_t ms) {   // one at a time: the messages come from the ro
     return true;
 }
 void wakingGive(void) { __atomic_store_n(&gWaking, 0u, __ATOMIC_SEQ_CST); }
+// One record at each existing transition, never in the suspended CPU's
+// prepare, poll or restore callback. No extra device reads or wake-ups.
+namespace history = opd2515_history;
+history::Journal gHistory = {};
+history::Capture gHistoryCapture = {};
+history::EntryCursor gHistoryEntries = {};
+
+__attribute__((noinline))
+void historyEdge(history::Kind kind, const Opd2515BatteryTelemetry &battery, int panelOk = -1) {
+    history::Event e = {};
+    e.kind = kind;
+    e.depth = kind == history::kPlan ? gDepthNow : 0u;
+    e.panel = panelOk;
+    e.age = battery.up ? battery.watch.ageMs[opd2515_watch::kSoc] : opd2515_watch::kNever;
+    e.soc = e.age != opd2515_watch::kNever && battery.watch.socPct <= 100u ? static_cast<int32_t>(battery.watch.socPct) : -1;
+    e.external = history::externalPower(battery.up, battery.watch.plug, battery.usbOnline, battery.pumps,
+                                        kind == history::kPlan && gCharging != 0u);
+    gHistory.push(e, [] { return counterMs(nowTicks()); }, gHistoryCapture.partial());
+}
+
+__attribute__((noinline))
+void historyWake(history::Kind kind) {
+    if (!gHistoryCapture.observe()) return;
+    history::Event e = {};
+    e.kind = kind;
+    if (kind == history::kWake) {
+        e.reason = wokeBy(armcpu_sleep_stats.last_reason);
+        e.slept = counterMs(armcpu_sleep_stats.asleep_ticks);
+        e.aosd = history::residencyMs(gStatsVa != nullptr, gModeBefore[0].accum, gModeAfter[0].accum, e.slept);
+        e.ddr = history::residencyMs(gStatsVa != nullptr, gModeBefore[2].accum, gModeAfter[2].accum, e.slept);
+        e.cut = gCut;
+        e.waits = gDeepWaits;
+        e.refused = gDeepRefused;
+        e.samples = gDrain.n;
+        e.changes = gDrain.changes;
+        e.varied = history::movingDischarge(gDrain.n, gDrain.min[0], gDrain.max[0]);
+        e.uv = gDrain.uv;
+        e.steps100 = drainAverage(0);
+        e.rc = gDrain.rc;
+        e.plug = history::plugSeen(gPlugRc[0], gPlugRc[1]);
+    }
+    gHistory.push(e, [] { return counterMs(nowTicks()); }, gHistoryCapture.partial());
+}
+
 void goDown(void) {
     if (wakingTake(10000u)) wakingGive();   // the end of a late check
     if (__atomic_load_n(&gDown, __ATOMIC_ACQUIRE) != 0u) return;
@@ -519,6 +564,7 @@ void goDown(void) {
     gCharging = opd2515_fastchg_sleep(1) != 0 ? 1u : 0u;
     Opd2515BatteryTelemetry battery = {};
     opd2515_battery_get_telemetry(&battery);
+    if (gHistoryCapture.observe()) historyEdge(history::kPlan, battery);
     const bool charger = battery.up && battery.usbOnline != 0u;
     const uint32_t was = armcpu_sleep_wake_after(0, 0u), after = opd2515_sleep::secondsOf(was, gLongestS, charger);
     if (after != was) { gLongestWas = was; gLongestOurs = 1u; (void)armcpu_sleep_wake_after(1, after); }
@@ -574,6 +620,7 @@ void comeUp(const char *how) {
     if (__atomic_load_n(&gDown, __ATOMIC_ACQUIRE) == 0u) {   // the second message of a wake, or lateCheck() was here before the cores went off
         guardOff();
         const uint32_t entries = armcpu_sleep_stats.entries;
+        gHistoryEntries.reconcile(entries, historyWake);
         const bool missed = entries != gEntriesSeen && wokeByPerson() && gPollSays != OpdPmicTap;   // a double tap: see Reason::kTouch
         gEntriesSeen = entries;
         if (missed && root) root->requestUserActive(root, personName());
@@ -599,9 +646,11 @@ void comeUp(const char *how) {
         thread_t t;
         if (kernel_thread_start(displayLost, nullptr, &t) == KERN_SUCCESS) thread_deallocate(t);
     }
+    gHistoryEntries.finish(gEntriesBefore, armcpu_sleep_stats.entries, historyWake);
     // From here on a request for the screen is carried out at once again; one that came meanwhile follows below.
     __atomic_store_n(&gDown, 0u, __ATOMIC_SEQ_CST);
     gEntriesSeen = armcpu_sleep_stats.entries;
+    gHistoryEntries.reconcile(gEntriesSeen, historyWake);
     const bool wanted = __atomic_exchange_n(&gScreenWanted, 0u, __ATOMIC_SEQ_CST) != 0u;
     const uint32_t reason = armcpu_sleep_stats.last_reason;
     const bool slept = armcpu_sleep_stats.entries != gEntriesBefore;
@@ -698,7 +747,10 @@ void sleepThread(void *, wait_result_t) {
     }
     if (notifier && !registerSleepWakeInterest(announced, nullptr, nullptr)) IOLog("opd2515 sleep: no early notice, a sleep with the screen on may be undone\n");
     gStage = notifier ? 2 : -3;
-    if (notifier) opd2515_sleep_ready = 1u;
+    if (notifier) {
+        gHistoryCapture.platformReady();
+        opd2515_sleep_ready = 1u;
+    }
     IOLog("opd2515 sleep: %s\n", notifier ? "ready (power key, charger, touch, timer)" : "no sleep/wake interest");
     thread_terminate(current_thread());
 }
@@ -758,6 +810,43 @@ const char *word(const char *s, char *out, size_t cap) {   // next word, the res
     return s;
 }
 
+__attribute__((noinline))
+void showHistory() {
+    if (!gHistoryCapture.active()) {
+        sm8845_usbcon_printf("\r\n[slph] unavailable\r\n");
+        return;
+    }
+    history::Range r = {};
+    // A late check can still append a correction to its cancellation.
+    if (__atomic_load_n(&gWaking, __ATOMIC_ACQUIRE) || !gHistory.snapshot(r)) {
+        sm8845_usbcon_printf("\r\n[slph] busy\r\n");
+        return;
+    }
+    sm8845_usbcon_printf("\r\n[slph] begin v=1 first=%llu next=%llu lost=%u now_ms=%llu\r\n",
+                         r.first, r.next, r.lost, counterMs(nowTicks()));
+    history::Event e = {};
+    bool ok = true;
+    for (uint64_t i = r.first; i < r.next; ++i) {
+        if (!gHistory.read(i, e)) { ok = false; break; }
+        if (e.kind == history::kWake) {
+            sm8845_usbcon_printf("[slph] id=%llu ms=%llu event=wake slept_ms=%llu aosd_ms=%lld ddr_ms=%lld "
+                                 "cut=%u waits=%u refused=%u varied=%u n=%u changes=%u uv=%u steps100=%d rc=%d plug=%d why=%s\r\n",
+                                 i, e.at, e.slept, e.aosd, e.ddr, e.cut, e.waits, e.refused, e.varied,
+                                 e.samples, e.changes, e.uv, e.steps100, e.rc, e.plug, e.reason);
+        } else if (e.kind == history::kCancel || e.kind == history::kGap) {
+            sm8845_usbcon_printf("[slph] id=%llu ms=%llu event=%s\r\n", i, e.at, e.kind == history::kGap ? "gap" : "cancel");
+        } else {
+            const char *what = e.kind == history::kOff ? "off" : e.kind == history::kOn ? "on" : "plan";
+            sm8845_usbcon_printf("[slph] id=%llu ms=%llu event=%s soc=%d age_ms=%u external=%d depth=%u panel=%d\r\n",
+                                 i, e.at, what, e.soc, e.age, e.external, e.depth, e.panel);
+        }
+    }
+    history::Range end = {};
+    ok = ok && !__atomic_load_n(&gWaking, __ATOMIC_ACQUIRE) &&
+         gHistory.snapshot(end) && end.next == r.next && end.lost == r.lost;
+    sm8845_usbcon_printf("[slph] end next=%llu complete=%d\r\n", r.next, ok ? 1 : 0);
+}
+
 void runCmd(thread_call_param_t, thread_call_param_t) {
     static char what[12], a[16], b[16];   // one command at a time (gCmdBusy)
     static char line[768];
@@ -804,6 +893,8 @@ void runCmd(thread_call_param_t, thread_call_param_t) {
         if (set) gPollFixed = num >= 10u && num <= 10000u ? num : 0u;
         sm8845_usbcon_printf("\r\n[slp] poll: last sleep %u ms, fixed %u, key interrupt %s\r\n", gPollMs, gPollFixed,
                              opd2515_pmic_irq_armed() ? "on" : "off");
+    } else if (strcmp(what, "history") == 0) {
+        showHistory();
     } else if (strcmp(what, "drain") == 0) {   // the battery in the last sleep, one step is about 1 mA
         sm8845_usbcon_printf("\r\n[slp] drain: %u readings, %u different, %u uV, rc=%d\r\n", gDrain.n, gDrain.changes, gDrain.uv, gDrain.rc);
         for (uint32_t k = 0; k < 3u; ++k)
@@ -844,7 +935,7 @@ void runCmd(thread_call_param_t, thread_call_param_t) {
                              gHang == 2u && gGuardArmed != 0u ? "the tablet restarts within 30 s, slp hang 0 stops it" :
                              gHang == 1u && gGuard != 0u ? "a sleep that is awake for 30 s in all ends in a restart; the deep part does not count" : "normal");
     } else {
-        sm8845_usbcon_printf("\r\n[slp] usage: slp [disp|gpu|usb|video|cover [0|1] | ufs [groups] | longest|alarm [s] | poll [ms] | drain | "
+        sm8845_usbcon_printf("\r\n[slp] usage: slp [disp|gpu|usb|video|cover [0|1] | ufs [groups] | longest|alarm [s] | poll [ms] | drain | history | "
                              "votes | mon cxpc|aoss|off | vx | wdt | hang [0|1|2]]\r\n");
     }
     __atomic_store_n(&gCmdBusy, 0u, __ATOMIC_RELEASE);
@@ -853,7 +944,9 @@ void runCmd(thread_call_param_t, thread_call_param_t) {
 int cmdSlp(const char *line) {
     if (!line || strncmp(line, "slp", 3) != 0 || (line[3] != '\0' && line[3] != ' ')) return 0;
     if (!gCmdCall || __atomic_exchange_n(&gCmdBusy, 1u, __ATOMIC_ACQ_REL) != 0u) {
-        sm8845_usbcon_printf("\r\n[slp] busy\r\n");
+        const char *request = line + 3;
+        while (*request == ' ') ++request;
+        sm8845_usbcon_printf("\r\n[%s] busy\r\n", strcmp(request, "history") == 0 ? "slph" : "slp");
         return 1;
     }
     strlcpy(gCmd, line + 3, sizeof(gCmd));
@@ -862,6 +955,13 @@ int cmdSlp(const char *line) {
 }
 
 }  // namespace
+
+extern "C" void opd2515_sleep_history_screen(int off, int panelOk) {
+    if (!gHistoryCapture.observe()) return;
+    Opd2515BatteryTelemetry battery = {};
+    opd2515_battery_get_telemetry(&battery); // copy of the battery worker's cache only
+    historyEdge(off ? history::kOff : history::kOn, battery, panelOk);
+}
 
 // From the screen's switch (Opd2515Buttons.cpp): 1 = not now, the tablet is going to sleep. It is remembered, the system wakes as soon as it can.
 extern "C" int opd2515_sleep_screen_later(void) {
@@ -898,7 +998,10 @@ extern "C" void opd2515_sleep_init(void) {
     if (!gDumpOff) IOLog("opd2515 sleep: the memory dump could not be switched off, no watchdog during a sleep\n");
     gPcieRc = opd2515_pcie_idle();
     gCmdCall = thread_call_allocate(runCmd, nullptr);
-    if (gCmdCall) sm8845_usbcon_register_cmd(cmdSlp);
+    if (gCmdCall) {
+        sm8845_usbcon_register_cmd(cmdSlp);
+        gHistoryCapture.registered();
+    }
     thread_t th = nullptr;
     if (kernel_thread_start(sleepThread, nullptr, &th) == KERN_SUCCESS) thread_deallocate(th);
     else gStage = -1;

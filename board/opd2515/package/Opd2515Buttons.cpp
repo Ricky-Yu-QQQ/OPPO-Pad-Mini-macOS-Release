@@ -30,6 +30,7 @@
 #include "Opd2515Sensors.h"
 #include "Opd2515Camera.h"
 #include "Opd2515ButtonsProto.h"
+#include "Opd2515Sleep.h"
 
 extern "C" {
 int  reboot_kernel(int howto, char *message);
@@ -356,6 +357,7 @@ bool applyScreenOffHardwareLocked(bool wantOff, const char *reason, bool skipLoc
         }
         opd2515_touch_set_sleep(1);
         panelOk = opd2515_dpu_panel_transition(true, epoch);
+        opd2515_sleep_history_screen(1, panelOk);
         opd2515_sensors_set_sleep(1);      // Pause continuous IMU/ALS streams while screen is off (Hall stays active)
         opd2515_penchg_set_screen_on(0);   // Switch MT5806 to slow scan while screen is off
         opd2515_flash_set_screen_off(1);   // Force rear torch OFF on display sleep
@@ -372,6 +374,7 @@ bool applyScreenOffHardwareLocked(bool wantOff, const char *reason, bool skipLoc
         panelOk = opd2515_dpu_panel_transition(false, epoch);
         __atomic_store_n(&gLastWakeAbs, mach_absolute_time(), __ATOMIC_RELEASE);
         __atomic_store_n(&gScreenOff, 0u, __ATOMIC_RELEASE);
+        opd2515_sleep_history_screen(0, panelOk);
         opd2515_battery_wake_if_slow();
         opd2515_kbd_set_keepalive(ka ? ka : 45u);
         opd2515_touch_set_sleep(0);
@@ -950,6 +953,10 @@ extern "C" int opd2515_buttons_screen_wait(uint32_t seen, uint32_t timeoutMs, ui
     IOLockUnlock(gScreenEventLock);
     return err;
 }
+extern "C" uint32_t opd2515_buttons_screen_epoch(void) {
+    return static_cast<uint32_t>(__atomic_load_n(&gScreenEpoch, __ATOMIC_ACQUIRE));
+}
+
 extern "C" int opd2515_buttons_is_screen_off(void) {
     return __atomic_load_n(&gScreenOff, __ATOMIC_ACQUIRE) ? 1 : 0;
 }

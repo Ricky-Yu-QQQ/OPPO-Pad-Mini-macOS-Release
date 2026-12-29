@@ -51,6 +51,7 @@ WIFI_KEYS_HOST_TEST_CPP = ROOT / "tests/wifi_keys_host_test.cpp"
 BT_HOST_TEST_CPP = ROOT / "tests/bt_host_test.cpp"
 FBSNAP_HOST_TEST_CPP = ROOT / "tests/fbsnap_host_test.cpp"
 POWER_HOST_TEST_CPP = ROOT / "tests/power_host_test.cpp"
+COORD_HOST_TEST_CPP = ROOT / "tests/coord_host_test.cpp"
 VIDEO_HOST_TEST_CPP = ROOT / "tests/video_host_test.cpp"
 VT_HIDDEN_HOST_TEST_CPP = ROOT / "tests/vt_hidden_host_test.cpp"
 TOUCH_HOST_TEST_CPP = ROOT / "tests/touch_host_test.cpp"
@@ -123,6 +124,7 @@ VT_HOST_TESTS_CPP = [ROOT / "tests" / name for name in ("vt_host_close_host_test
 BUTTONS_HOST_TEST_CPP = ROOT / "tests/buttons_host_test.cpp"
 BATTERY_HOST_TEST_CPP = ROOT / "tests/battery_host_test.cpp"
 SLEEP_PLAN_HOST_TEST_CPP = ROOT / "tests/sleep_plan_host_test.cpp"
+SLEEP_HISTORY_HOST_TEST_CPP = ROOT / "tests/sleep_history_host_test.cpp"
 SLEEP_GUARD_HOST_TEST_CPP = ROOT / "tests/sleep_guard_host_test.cpp"
 DISP_GATE_HOST_TEST_CPP = ROOT / "tests/disp_gate_host_test.cpp"
 SOUND_REST_HOST_TEST_CPP = ROOT / "tests/sound_rest_host_test.cpp"
@@ -882,6 +884,7 @@ def gate_c_host_unit_test(
         ("bt_host_test", BT_HOST_TEST_CPP),
         ("fbsnap_host_test", FBSNAP_HOST_TEST_CPP),
         ("power_host_test", POWER_HOST_TEST_CPP),
+        ("coord_host_test", COORD_HOST_TEST_CPP),
         ("video_host_test", VIDEO_HOST_TEST_CPP),
         ("vt_hidden_host_test", VT_HIDDEN_HOST_TEST_CPP),
         ("touch_host_test", TOUCH_HOST_TEST_CPP),
@@ -891,6 +894,7 @@ def gate_c_host_unit_test(
         ("buttons_host_test", BUTTONS_HOST_TEST_CPP),
         ("battery_host_test", BATTERY_HOST_TEST_CPP),
         ("sleep_plan_host_test", SLEEP_PLAN_HOST_TEST_CPP),
+        ("sleep_history_host_test", SLEEP_HISTORY_HOST_TEST_CPP),
         ("sleep_guard_host_test", SLEEP_GUARD_HOST_TEST_CPP),
         ("disp_gate_host_test", DISP_GATE_HOST_TEST_CPP),
         ("sound_rest_host_test", SOUND_REST_HOST_TEST_CPP),
@@ -1867,6 +1871,10 @@ def gate_c_host_unit_test(
             "scripts/codesign_identity.sh",
             "scripts/build_and_audit.sh",
             "scripts/build_ota_manifest.py",
+        ]),
+        ("test_sleep_history", "tests/test_sleep_history.py", [
+            "scripts/sleep_history.py", "board/opd2515/package/Opd2515Sleep.cpp",
+            "board/opd2515/package/Opd2515SleepHistory.h",
         ]),
         ("test_opd_sleepd_install", "tests/test_opd_sleepd_install.py", [
             "tools/tablet/opd-sleepd/install.sh",

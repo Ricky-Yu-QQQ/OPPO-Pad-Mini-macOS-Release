@@ -33,6 +33,10 @@
 
 using namespace opd2515_power;
 extern "C" int opd2515_buttons_is_screen_off(void);
+extern "C" uint32_t opd2515_buttons_screen_epoch(void);
+extern "C" uint32_t opd2515_gpu_coord_last_mhz(void);
+extern "C" uint64_t opd2515_coord_session(void);
+extern "C" void opd2515_coord_restart(void);
 extern "C" int opd2515_buttons_is_sleep_paced(void);
 
 typedef struct processor *processor_t;
@@ -241,8 +245,7 @@ struct ScmiDomainState {
     ScmiPerfLevel       levels[kScmiMaxLevels];
     uint32_t            minLimit;
     uint32_t            maxLimit;
-    uint32_t            curLevel;
-    uint32_t            curKhz;
+    opd2515_coord::ClockReading current;
     bool                fcSetValid;
     ScmiFastChannelInfo fcSet;
     bool                fcGetValid;
@@ -266,7 +269,7 @@ struct ScmiState {
     uint32_t          numDomains;
     ScmiDomainState   dom[kScmiMaxDomains];
     uint32_t          outBuf[kScmiMaxPayloadWords];
-    IOLock           *lock;
+    opd2515_coord::ClockLocks<IOLock> locks;
 };
 
 static ScmiState gScmi = {};
@@ -348,8 +351,8 @@ static volatile int32_t  gWallRc[2];       // 0 fine, -5 out of range, -3 refuse
 // set false: only asks.
 __attribute__((noinline))
 static void wallExchange(bool set, uint32_t wallC) {
-    if (!gScmi.lock) return;
-    IOLockLock(gScmi.lock);
+    if (!gScmi.locks.mailbox) return;
+    IOLockLock(gScmi.locks.mailbox);
     if (!gWallSh) gWallMap[0] = mapDevicePage(kCpucpShmemPhys, &gWallSh);
     if (!gWallBell) gWallMap[1] = mapDevicePage(kCpucpTxPhys, &gWallBell);
     for (uint32_t c = 0u; c < 2u; ++c) {
@@ -363,7 +366,7 @@ static void wallExchange(bool set, uint32_t wallC) {
         gWallMilliC[c] = ask == 0 && nw >= 2u ? gScmi.outBuf[1] : 0u;
         gWallRc[c] = rc != 0 ? rc : ask;
     }
-    IOLockUnlock(gScmi.lock);
+    IOLockUnlock(gScmi.locks.mailbox);
     sm8845_usbcon_printf("\r\n[wall] %s: middle cores %u mC (rc %d), big cores %u mC (rc %d)\r\n", set ? "set" : "asked", gWallMilliC[0], gWallRc[0], gWallMilliC[1], gWallRc[1]);
 }
 // The firmware forgets a value with a restart and starts with 105 C; Android runs with 95 C, so that is what is set unless the user has chosen
@@ -453,18 +456,23 @@ static void scmiRefreshCurLocked() {
     for (uint32_t d = 0; d < gScmi.numDomains && d < kScmiMaxDomains; ++d) {
         uint32_t in[1] = { d };
         uint32_t nw = 0;
+        auto &ds = gScmi.dom[d];
+        const uint32_t ticket = ds.current.ticket();
         if (scmiXferLocked(kScmiProtoPerf, kScmiMsgLevelGet, in, 1u, &nw) == 0 && nw >= 2u) {
-            gScmi.dom[d].curLevel = gScmi.outBuf[1];
-            uint32_t khz = scmiLookupLevelKhz(gScmi.dom[d].levels, gScmi.dom[d].numLevels, gScmi.outBuf[1]);
-            gScmi.dom[d].curKhz = khz ? khz : gScmi.outBuf[1];
+            const uint32_t level = gScmi.outBuf[1];
+            const uint32_t khz = scmiLookupLevelKhz(ds.levels, ds.numLevels, level);
+            // A FastChannel change during this mailbox transfer takes priority.
+            IOLockLock(gScmi.locks.fast);
+            (void)ds.current.refresh(ticket, level, khz ? khz : level);
+            IOLockUnlock(gScmi.locks.fast);
         }
     }
 }
 
 __attribute__((noinline))
 static bool scmiProbeReadOnly() {
-    if (!gScmi.lock) return false;
-    IOLockLock(gScmi.lock);
+    if (!gScmi.locks.ready()) return false;
+    IOLockLock(gScmi.locks.mailbox);
     if (!gScmi.probed) {
         gScmi.probed = true;
         uint32_t nw = 0;
@@ -479,7 +487,7 @@ static bool scmiProbeReadOnly() {
                 gScmi.numDomains = gScmi.outBuf[1] & 0xffffu;
                 uint32_t cap = (gScmi.numDomains > kScmiMaxDomains) ? kScmiMaxDomains : gScmi.numDomains;
                 for (uint32_t d = 0; d < cap; ++d) scmiProbeDomainLocked(d);
-                gScmi.ok = (cap > 0u && gScmi.dom[0].discovered);
+                __atomic_store_n(&gScmi.ok, cap > 0u && gScmi.dom[0].discovered, __ATOMIC_RELEASE);
             }
         }
         sm8845_usbcon_printf("[freq] SCMI 0x13 RO probe: ok=%u baseVer=0x%x perfVer=0x%x domains=%u (perf=%u/%u prime=%u/%u fc=%u/%u)\r\n",
@@ -490,14 +498,14 @@ static bool scmiProbeReadOnly() {
     }
     if (gScmi.ok) scmiRefreshCurLocked();
     bool ok = gScmi.ok;
-    IOLockUnlock(gScmi.lock);
+    IOLockUnlock(gScmi.locks.mailbox);
     return ok;
 }
 
 // FastChannel 32-bit ISV=1 level write (strictly verified pdp0/pdp1 TX addresses only; NEVER touches RX!)
 __attribute__((noinline))
 static bool scmiFastSet(uint32_t d, uint32_t idx) {
-    if (d >= kScmiMaxDomains || !gScmi.ok) return false;
+    if (d >= kScmiMaxDomains || !__atomic_load_n(&gScmi.ok, __ATOMIC_ACQUIRE)) return false;
     ScmiDomainState &ds = gScmi.dom[d];
     if (!ds.fcTrusted || idx >= ds.numLevels) return false;
     volatile uint8_t *base = (d == 0u) ? gScmi.pdp0Va : gScmi.pdp1Va;
@@ -509,8 +517,7 @@ static bool scmiFastSet(uint32_t d, uint32_t idx) {
     __asm__ volatile("dsb sy" ::: "memory");
     mmioWr32(base, dbOff, static_cast<uint32_t>(ds.fcSet.dbSet));
     __asm__ volatile("dsb sy" ::: "memory");
-    ds.curLevel = lvlVal;
-    ds.curKhz   = ds.levels[idx].khz;
+    ds.current.write(lvlVal, ds.levels[idx].khz);
     return true;
 }
 
@@ -518,8 +525,8 @@ static bool scmiFastSet(uint32_t d, uint32_t idx) {
 // 3. Stage 7A.3 Thermal Protection + Stage 7B.2 CPU Governor (DEFAULT OFF!)
 // ============================================================================
 struct Stage7GovState {
-    volatile uint32_t runRequested;  // 1 = governor thread should run
-    volatile uint32_t running;       // 1 = governor thread currently alive
+    opd2515_coord::GovernorOwner owner; // only one thread owns the governor and its windows
+    opd2515_coord::CpuGate cpuGate; // retire under gScmi.locks.fast, before any clock restoration
     volatile uint32_t freqGovOn;     // 1 = dynamic CPU frequency scaling active
     volatile uint32_t thermGovOn;    // 1 = thermal ceiling + shell gears + shutdown guard active
     volatile uint32_t turboOn;       // 1 = Prime 3.53-3.80 GHz boost allowed
@@ -580,23 +587,23 @@ struct DdrBcmState {
     uint32_t          sh5Addr, sh5Unit, sh5Width;
     volatile uint32_t autoOn;
     volatile uint32_t multiTierOn;         // M2-B hot-toggle (`ddr multitier on|off`, default 1): 4-tier 4.8/9.6/12.8/16.5G
-    volatile uint32_t pendingOffDownshift; // set on auto=0 so govTickOnce releases 16.5G -> 4.8G race-free
+    volatile uint32_t changing;            // one auto-mode transition at a time
     volatile uint32_t downshifting;        // Dekker SEQ_CST guard against concurrent UFS pre-read boost
     volatile uint32_t acvAutoMask;         // optional ACV one-hot bitmask paired with 16.5G (0=off, 0x4=BIT2, 0x8=APPS)
-    volatile uint32_t acvCurMask;          // currently active APPS DRV2 ACV mask (0=released)
+    volatile uint32_t acvCurMask;          // ACV receipt, 0=released, 0x10=unconfirmed
     volatile uint32_t curKbps;
     volatile uint32_t changes;
     volatile uint32_t ufsBoosts;           // synchronous UFS pre-read DDR/ACV raises
     uint64_t          lastUfsOps;          // mutated solely by govTickDdrAuto
-    volatile int      state;      // -1=unvoted, 0=low(4.8G), 1..3=tiers; mutated solely by govTickOnce
     DdrAutoState      autoSt;     // mutated solely by govTickOnce
 };
 
 static DdrBcmState gDdr = {
-    nullptr, 0u, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0ULL, -1, { -1, 0u, 0u }
+    nullptr, 0u, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0ULL, { -1, 0u, 0u }
 };
 
 static void ufsPreReadDdrBoost(void);
+static opd2515_coord::Control gCoordControl = {}; // off each boot, one atomic selector shared between workers
 static volatile uint32_t gPowerMode = kPowerAtStart;   // kern.opd2515.power_mode, PowerMode
 static volatile uint8_t gOwnProfile = kThermalProfileBalanced;   // the profile chosen by hand; "no mode" gives it back
 static CpuBounce gBounce[kScmiMaxDomains];
@@ -640,18 +647,29 @@ static bool ddrEnsureProbed() {
 }
 
 static volatile uint32_t gDdrSleepMcKbps = 0u;
+static uint32_t gDdrPairErrors = 0u, gDdrRepairErrors = 0u;
+static uint32_t gDdrPairUnknown = 0u, gDdrAcvErrors = 0u;
+static volatile uint32_t gDdrAutoKeepOff = 0u; // respect a manual off before Stage 7 starts
 
 __attribute__((noinline))
 static int ddrVotePairKbpsLocked(uint32_t mcKbps, uint32_t shKbps, bool abEqIb, bool quiet) {
-    const uint32_t mcCmd = rpmhBcmVoteWord(mcKbps, gDdr.mcUnit, gDdr.mcWidth, 4u, abEqIb);
-    const uint32_t shCmd = rpmhBcmVoteWord(shKbps, gDdr.shUnit, gDdr.shWidth, 16u, abEqIb);
-    int r0 = opd2515_rpmh_bcm_vote("SH0", shCmd, quiet ? 1 : 0);
-    int r1 = opd2515_rpmh_bcm_vote("MC0", mcCmd, quiet ? 1 : 0);
-    if (r0 == 0 && r1 == 0) {
-        __atomic_store_n(&gDdr.curKbps, mcKbps, __ATOMIC_RELEASE);
+    const uint32_t previous = __atomic_load_n(&gDdr.curKbps, __ATOMIC_ACQUIRE);
+    const auto result = opd2515_coord::votePair(previous, mcKbps, shKbps, [&](bool sh, uint32_t kbps) {
+        const uint32_t cmd = sh ? rpmhBcmVoteWord(kbps, gDdr.shUnit, gDdr.shWidth, 16u, abEqIb)
+                                : rpmhBcmVoteWord(kbps, gDdr.mcUnit, gDdr.mcWidth, 4u, abEqIb);
+        return opd2515_rpmh_bcm_vote(sh ? "SH0" : "MC0", cmd, quiet ? 1 : 0);
+    });
+    // On failed recovery zero forces both checks in ufsPreReadDdrBoost
+    // through the locked path. Publish before clearing downshifting.
+    __atomic_store_n(&gDdrPairUnknown, result.error && !result.confirmed ? 1u : 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gDdr.curKbps, result.confirmed, __ATOMIC_RELEASE);
+    if (!result.error) {
         __atomic_fetch_add(&gDdr.changes, 1u, __ATOMIC_RELAXED);
+    } else {
+        __atomic_fetch_add(&gDdrPairErrors, 1u, __ATOMIC_RELAXED);
+        if (result.repairError) __atomic_fetch_add(&gDdrRepairErrors, 1u, __ATOMIC_RELAXED);
     }
-    return (r0 != 0) ? r0 : r1;
+    return result.error;
 }
 
 __attribute__((noinline))
@@ -673,9 +691,8 @@ static int ddrVoteAcvLocked(uint32_t mask, bool quiet) {
     const uint32_t m = mask & 0xfu;
     const uint32_t cmd = rpmhBcmMaskVoteWord(m, m != 0u);
     const int rc = opd2515_rpmh_bcm_vote("ACV", cmd, quiet ? 1 : 0);
-    if (rc == 0) {
-        __atomic_store_n(&gDdr.acvCurMask, m, __ATOMIC_RELEASE);
-    }
+    __atomic_store_n(&gDdr.acvCurMask, opd2515_coord::acvReceipt(m, rc), __ATOMIC_RELEASE);
+    if (rc) __atomic_fetch_add(&gDdrAcvErrors, 1u, __ATOMIC_RELAXED);
     return rc;
 }
 
@@ -694,19 +711,22 @@ static int ddrVoteAcv(uint32_t mask, bool quiet) {
 // MC0/SH0=16.5G (+ ACV if configured) under gDdr.voteLock before UFS DMA submission.
 __attribute__((noinline))
 static void ufsPreReadDdrBoost(void) {
-    if (__atomic_load_n(&gDdr.autoOn, __ATOMIC_ACQUIRE) == 0u) return;
-    if (__atomic_load_n(&native_legacy_swap_accepted_count, __ATOMIC_ACQUIRE) == 0u) return;
-    if (opd2515_lpm_is_sleeping()) return;
+    const bool enabled = __atomic_load_n(&gDdr.autoOn, __ATOMIC_ACQUIRE) != 0u;
+    const bool releasing = __atomic_load_n(&gDdr.downshifting, __ATOMIC_SEQ_CST) != 0u;
+    if (!enabled && !releasing) return;
+    // Sleep can start after a release passed its last inflight check.
+    // It suppresses a boost, never the wait for an in-progress release.
+    const bool canBoost = __atomic_load_n(&native_legacy_swap_accepted_count, __ATOMIC_ACQUIRE) != 0u &&
+                          !opd2515_lpm_is_sleeping();
     const bool mt = (__atomic_load_n(&gDdr.multiTierOn, __ATOMIC_ACQUIRE) != 0u);
     const uint32_t wantAcv = mt ? 0u : (__atomic_load_n(&gDdr.acvAutoMask, __ATOMIC_ACQUIRE) & 0xfu);
-    if (__atomic_load_n(&gDdr.downshifting, __ATOMIC_SEQ_CST) == 0u &&
-        __atomic_load_n(&gDdr.curKbps, __ATOMIC_ACQUIRE) >= 9600000u &&
-        (wantAcv == 0u || __atomic_load_n(&gDdr.acvCurMask, __ATOMIC_ACQUIRE) != 0u)) {
-        return;
-    }
+    if (opd2515_coord::ufsMayBypass(enabled, releasing,
+        __atomic_load_n(&gDdr.curKbps, __ATOMIC_ACQUIRE),
+        __atomic_load_n(&gDdr.acvCurMask, __ATOMIC_ACQUIRE), wantAcv, canBoost)) return;
     if (!gDdr.voteLock) return;
     IOLockLock(gDdr.voteLock);
     if (__atomic_load_n(&gDdr.autoOn, __ATOMIC_ACQUIRE) != 0u &&
+        __atomic_load_n(&native_legacy_swap_accepted_count, __ATOMIC_ACQUIRE) != 0u &&
         !opd2515_lpm_is_sleeping() &&
         gDdr.mcAddr != 0u && gDdr.shAddr != 0u) {
         bool raised = false;
@@ -718,7 +738,7 @@ static void ufsPreReadDdrBoost(void) {
             }
         }
         const uint32_t m = mtLocked ? 0u : (__atomic_load_n(&gDdr.acvAutoMask, __ATOMIC_ACQUIRE) & 0xfu);
-        if (m != 0u && __atomic_load_n(&gDdr.acvCurMask, __ATOMIC_ACQUIRE) == 0u) {
+        if (m && !opd2515_coord::acvCovers(__atomic_load_n(&gDdr.acvCurMask, __ATOMIC_ACQUIRE), m)) {
             if (ddrVoteAcvLocked(m, true) == 0) {
                 raised = true;
             }
@@ -745,15 +765,19 @@ static int ddrVoteFastPathKbps(uint32_t kbps, bool quiet) {
 __attribute__((noinline))
 static void dumpDdrStatus() {
     (void)ddrEnsureProbed();
+    // Report the acknowledged floor, even if a pre-read intervened between ticks.
+    const uint32_t multi = __atomic_load_n(&gDdr.multiTierOn, __ATOMIC_ACQUIRE);
+    const uint32_t cur = __atomic_load_n(&gDdr.curKbps, __ATOMIC_ACQUIRE);
+    DdrAutoState observed = { -1, 0u, 0u };
+    if (multi) ddrMultiTierSyncState(DdrMultiTierConfig{}, observed, cur);
+    else ddrAutoSyncState(DdrCpuAutoConfig{}, observed, cur);
     sm8845_usbcon_printf(
         "\r\n[ddr] auto=%u multitier=%u cur_kbps=%u state=%d changes=%u ufs_boost=%u mode=%s acv=0x%x(acv_auto=0x%x,@0x%x) MC0@0x%x(u=%u,w=%u) SH0@0x%x(u=%u,w=%u) MC4@0x%x SH5@0x%x\r\n",
         __atomic_load_n(&gDdr.autoOn, __ATOMIC_ACQUIRE),
-        __atomic_load_n(&gDdr.multiTierOn, __ATOMIC_ACQUIRE),
-        __atomic_load_n(&gDdr.curKbps, __ATOMIC_ACQUIRE),
-        __atomic_load_n(&gDdr.state, __ATOMIC_ACQUIRE),
+        multi, cur, observed.state,
         __atomic_load_n(&gDdr.changes, __ATOMIC_ACQUIRE),
         __atomic_load_n(&gDdr.ufsBoosts, __ATOMIC_ACQUIRE),
-        __atomic_load_n(&gDdr.multiTierOn, __ATOMIC_ACQUIRE) ? "multitier" : "cpu_only",
+        multi ? "multitier" : "cpu_only",
         __atomic_load_n(&gDdr.acvCurMask, __ATOMIC_ACQUIRE),
         __atomic_load_n(&gDdr.acvAutoMask, __ATOMIC_ACQUIRE),
         gDdr.acvAddr,
@@ -786,99 +810,120 @@ static void applyThermalProfile(uint8_t p, bool byHand = true) {
     __atomic_fetch_add(&gGov.profileGen, 1u, __ATOMIC_ACQ_REL);
 }
 
+// The lock orders a complete auto vote (including ACV) against a synchronous
+// disable. Do not let a sample taken before an off/on re-arm the old vote.
+static uint32_t ddrWantedAcv(bool multiTier, int8_t state) {
+    const uint32_t mask = __atomic_load_n(&gDdr.acvAutoMask, __ATOMIC_ACQUIRE);
+    return multiTier ? ddrMultiTierAcvMask(state, mask) : ddrAcvDesiredMask(state, mask);
+}
+
 __attribute__((noinline))
-static void govTickDdrAuto(uint32_t busiestPerf, uint32_t busiestPrime, uint32_t sumBusyPm,
+static void applyDdrAuto(uint32_t generation, uint32_t target, bool multiTier,
+                         opd2515_coord::DdrSample sample) {
+    if (!gDdr.voteLock) return;
+    if (!target && ddrWantedAcv(multiTier, gDdr.autoSt.state) ==
+                       __atomic_load_n(&gDdr.acvCurMask, __ATOMIC_ACQUIRE) &&
+        (__atomic_load_n(&gDdr.curKbps, __ATOMIC_ACQUIRE) >= 9600000u ||
+         !sm8845_ufs_get_inflight())) return;
+    IOLockLock(gDdr.voteLock);
+    const auto guardNow = [generation, multiTier]() -> opd2515_coord::DdrGuard {
+        return {generation, gCoordControl.read(), __atomic_load_n(&gDdr.autoOn, __ATOMIC_ACQUIRE) != 0u,
+                opd2515_lpm_is_sleeping() != 0, multiTier,
+                __atomic_load_n(&gDdr.multiTierOn, __ATOMIC_ACQUIRE) != 0u, gGov.cpuGate.stopped()};
+    };
+    const auto sessionNow = [generation] { return (generation & 1u) ? opd2515_coord_session() : 0u; };
+    const auto guard = guardNow();
+    const auto vote = opd2515_coord::ddrCommit(guard, sample, sessionNow(), target,
+        __atomic_load_n(&gDdr.curKbps, __ATOMIC_ACQUIRE),
+        sm8845_ufs_get_inflight() != 0u || sm8845_ufs_get_io_ops() != gDdr.lastUfsOps,
+        __atomic_load_n(&gDdrPairUnknown, __ATOMIC_ACQUIRE) != 0u);
+    if (vote.apply) {
+        target = vote.kbps;
+        multiTier = guard.multiTier;
+        // A UFS pre-read either sees the fence or is visible in inflight.
+        const uint32_t acv = __atomic_load_n(&gDdr.acvCurMask, __ATOMIC_ACQUIRE);
+        const bool low = target && target < 9600000u;
+        const bool fence = low || acv;
+        if (fence) __atomic_store_n(&gDdr.downshifting, 1u, __ATOMIC_SEQ_CST);
+        const bool busy = fence && (sm8845_ufs_get_inflight() != 0u ||
+                                     sm8845_ufs_get_io_ops() != gDdr.lastUfsOps);
+        if (low && busy) {
+            gDdr.autoSt.downStreak = 0u;
+        } else if (target) {
+            (void)ddrVotePairKbpsLocked(target, target, true, true);
+        }
+        // A timeout or a pre-read may have changed the confirmed pair. Never
+        // derive ACV from the requested tier or a stale pre-lock sample.
+        const uint32_t cur = __atomic_load_n(&gDdr.curKbps, __ATOMIC_ACQUIRE);
+        ddrSyncAuto(gDdr.autoSt, multiTier, cur,
+                    __atomic_load_n(&gDdrPairUnknown, __ATOMIC_ACQUIRE) != 0u,
+                    vote.preserveRise && generation == gCoordControl.read() && !gGov.cpuGate.stopped());
+        const uint32_t want = ddrWantedAcv(multiTier, gDdr.autoSt.state);
+        if (want != acv) {
+            const bool inflight = sm8845_ufs_get_inflight() != 0u;
+            const uint64_t live = sessionNow();
+            if (opd2515_coord::ddrAcvAllowed(guardNow(), sample, live, want, busy, inflight))
+                (void)ddrVoteAcvLocked(want, true);
+        }
+        if (fence) __atomic_store_n(&gDdr.downshifting, 0u, __ATOMIC_SEQ_CST);
+    }
+    IOLockUnlock(gDdr.voteLock);
+}
+
+__attribute__((noinline))
+static void govTickDdrAuto(uint32_t generation, opd2515_coord::DdrSample sample, uint64_t ms,
+                           uint32_t busiestPerf, uint32_t busiestPrime, uint32_t sumBusyPm,
                            bool uiActive, bool inputActive, bool burstActive) {
     static constexpr DdrCpuAutoConfig   kDdrCpuCfg = {};
     static constexpr DdrMultiTierConfig kDdrMtCfg  = {};
+    static DdrLoop loop = {}; // governor thread only
+    if (!loop.begin(generation, gCoordControl.read(), sample.measured, gDdr.autoSt)) {
+        // The load sample is stale before we even start. The pre-read
+        // helper checks live auto, sleep, swap and storage floor state.
+        if (sm8845_ufs_get_inflight()) ufsPreReadDdrBoost();
+        return;
+    }
     if (opd2515_lpm_is_sleeping()) return;
     const uint32_t swaps = __atomic_load_n(&native_legacy_swap_accepted_count, __ATOMIC_ACQUIRE);
     if (swaps == 0u) return;
 
-    if (__atomic_load_n(&gDdr.autoOn, __ATOMIC_ACQUIRE) == 0u) {
-        if (__atomic_exchange_n(&gDdr.pendingOffDownshift, 0u, __ATOMIC_ACQ_REL) != 0u) {
-            if (__atomic_load_n(&gDdr.acvCurMask, __ATOMIC_ACQUIRE) != 0u) {
-                (void)ddrVoteAcv(0u, true);
-            }
-            const uint32_t curK = __atomic_load_n(&gDdr.curKbps, __ATOMIC_ACQUIRE);
-            if (gDdr.autoSt.state > 0 || curK > kDdrCpuCfg.lowKbps) {
-                if (ddrVoteKbps(kDdrCpuCfg.lowKbps, true, true) == 0) {
-                    gDdr.autoSt = { 0, 0u, 0u };
-                    __atomic_store_n(&gDdr.state, 0, __ATOMIC_RELEASE);
-                }
-            } else {
-                ddrAutoSyncState(kDdrCpuCfg, gDdr.autoSt, curK);
-                gDdr.autoSt.upStreak = 0u;
-                gDdr.autoSt.downStreak = 0u;
-                __atomic_store_n(&gDdr.state, gDdr.autoSt.state, __ATOMIC_RELEASE);
-            }
-        }
-        return;
-    }
+    if (!__atomic_load_n(&gDdr.autoOn, __ATOMIC_ACQUIRE)) return;
 
     const bool multiTier = (__atomic_load_n(&gDdr.multiTierOn, __ATOMIC_ACQUIRE) != 0u);
     const uint32_t curKbps = __atomic_load_n(&gDdr.curKbps, __ATOMIC_ACQUIRE);
-    if (multiTier) {
-        ddrMultiTierSyncState(kDdrMtCfg, gDdr.autoSt, curKbps);
-        __atomic_store_n(&gDdr.state, gDdr.autoSt.state, __ATOMIC_RELEASE);
-    } else {
-        // Intermediate 9.6/12.8G maps to state=2 so heavy/UFS load upshifts to 16.5G and idle cools to 4.8G.
-        ddrAutoSyncState(kDdrCpuCfg, gDdr.autoSt, curKbps);
-        __atomic_store_n(&gDdr.state, gDdr.autoSt.state, __ATOMIC_RELEASE);
-    }
+    const bool unknown = __atomic_load_n(&gDdrPairUnknown, __ATOMIC_ACQUIRE) != 0u;
+    ddrSyncAuto(gDdr.autoSt, multiTier, curKbps, unknown, false);
     const uint64_t ufsOps = sm8845_ufs_get_io_ops();
     const bool ufsActive  = (ufsOps != gDdr.lastUfsOps) || (sm8845_ufs_get_inflight() != 0u);
     gDdr.lastUfsOps = ufsOps;
     Opd2515GpuTelemetry gt = {};
     opd2515_gpu_get_telemetry(&gt);
     const bool memHigh = (gTuneMemHigh != 0u && opd2515_buttons_is_screen_off() == 0);
-    const uint32_t targetKbps = multiTier
-        ? ddrAutoStepMultiTier(kDdrMtCfg, gDdr.autoSt,
-                               busiestPerf, busiestPrime, sumBusyPm, gt.busyPct,
-                               uiActive, ufsActive, burstActive || inputActive, memHigh)
-        : ddrAutoStepCpuOnly(kDdrCpuCfg, gDdr.autoSt,
-                             busiestPerf, busiestPrime, sumBusyPm, gt.busyPct,
-                             uiActive, ufsActive, inputActive || memHigh);
-    if (targetKbps != 0u) {
-        if (targetKbps >= 9600000u) {
-            if (ddrVoteKbps(targetKbps, true, true) == 0) {
-                const int8_t stVal = multiTier ? ddrMultiTierForKbps(kDdrMtCfg, targetKbps) : 1;
-                gDdr.autoSt.state = stVal;
-                __atomic_store_n(&gDdr.state, stVal, __ATOMIC_RELEASE);
-            }
-        } else if (ddrEnsureProbed() && gDdr.voteLock) {
-            // Dekker SEQ_CST downshift guard: never drop DDR below 9.6 GB/s while a UFS transfer is active.
-            IOLockLock(gDdr.voteLock);
-            __atomic_store_n(&gDdr.downshifting, 1u, __ATOMIC_SEQ_CST);
-            const bool ufsBusyNow = (sm8845_ufs_get_inflight() != 0u) ||
-                                    (sm8845_ufs_get_io_ops() != gDdr.lastUfsOps);
-            if (!ufsBusyNow) {
-                if (ddrVotePairKbpsLocked(targetKbps, targetKbps, true, true) == 0) {
-                    gDdr.autoSt.state = 0;
-                    __atomic_store_n(&gDdr.state, 0, __ATOMIC_RELEASE);
-                }
-                const uint32_t curAcv = __atomic_load_n(&gDdr.acvCurMask, __ATOMIC_ACQUIRE);
-                if (gDdr.autoSt.state == 0 && curAcv != 0u) {
-                    (void)ddrVoteAcvLocked(0u, true);
-                }
-            } else {
-                gDdr.autoSt.downStreak = 0u;
-            }
-            __atomic_store_n(&gDdr.downshifting, 0u, __ATOMIC_SEQ_CST);
-            IOLockUnlock(gDdr.voteLock);
-        }
+    uint32_t targetKbps = 0u;
+    if (gGov.cpuGate.stopped()) sample.expired = true;
+    const auto path = sample.select(multiTier, (generation & 1u) ? opd2515_coord_session() : 0u);
+    if (path == opd2515_coord::DdrPolicy::Expired) {
+        // Do not turn an expired pulse into a legacy UFS-assisted boost.
+        // Keep the recovery interval and recheck live storage under the lock.
+        loop.window = {};
+        gDdr.autoSt.upStreak = gDdr.autoSt.downStreak = 0u;
+    } else if (path == opd2515_coord::DdrPolicy::Coordinated) {
+        targetKbps = ddrCoordinated(kDdrMtCfg, loop.window, sample.measured, ms, curKbps,
+                                    __atomic_load_n(&gGov.curMhz[0], __ATOMIC_ACQUIRE),
+                                    __atomic_load_n(&gGov.curMhz[1], __ATOMIC_ACQUIRE),
+                                    busiestPerf, busiestPrime, sumBusyPm, gt,
+                                    uiActive, ufsActive, burstActive || inputActive, memHigh);
+    } else if (multiTier) {
+        targetKbps = ddrAutoStepMultiTier(kDdrMtCfg, gDdr.autoSt,
+                                          busiestPerf, busiestPrime, sumBusyPm, gt.busyPct,
+                                          uiActive, ufsActive, burstActive || inputActive, memHigh);
+    } else {
+        targetKbps = ddrAutoStepCpuOnly(kDdrCpuCfg, gDdr.autoSt,
+                                        busiestPerf, busiestPrime, sumBusyPm, gt.busyPct,
+                                        uiActive, ufsActive, inputActive || memHigh);
     }
-    // Continuously reconcile ACV with current ddrAuto state + acvAutoMask so hot-disable
-    // (`ddr acv auto 0`) or multi-tier step-down (<16.5G) takes effect within 12 ms.
-    const uint32_t acvMask = __atomic_load_n(&gDdr.acvAutoMask, __ATOMIC_ACQUIRE);
-    const uint32_t wantAcv = multiTier
-        ? ddrMultiTierAcvMask(gDdr.autoSt.state, acvMask)
-        : ddrAcvDesiredMask(gDdr.autoSt.state, acvMask);
-    if (wantAcv != __atomic_load_n(&gDdr.acvCurMask, __ATOMIC_ACQUIRE)) {
-        if (wantAcv != 0u || sm8845_ufs_get_inflight() == 0u) {
-            (void)ddrVoteAcv(wantAcv, true);
-        }
-    }
+    targetKbps = loop.recovery.request(unknown, targetKbps, ufsActive, multiTier);
+    applyDdrAuto(generation, targetKbps, multiTier, sample);
 }
 
 // How long a core of this cluster has been fully busy with the screen dark. A load that fills 1.15 GHz still shows 57 % at 2.0: keep it above half.
@@ -932,9 +977,9 @@ static void sysTraceSampleNow(uint64_t ms) {
     SysTraceSample &s = gTrace.buf[gTrace.head];
     s.uptimeMs      = static_cast<uint32_t>(ms);
     s.cpuPerfMhz    = static_cast<uint16_t>(gGov.freqGovOn ? __atomic_load_n(&gGov.curMhz[0], __ATOMIC_ACQUIRE)
-                                                           : (gScmi.ok ? (gScmi.dom[0].curKhz + 500u) / 1000u : 0u));
+                                                           : (gScmi.ok ? (gScmi.dom[0].current.khz() + 500u) / 1000u : 0u));
     s.cpuPrimeMhz   = static_cast<uint16_t>(gGov.freqGovOn ? __atomic_load_n(&gGov.curMhz[1], __ATOMIC_ACQUIRE)
-                                                           : (gScmi.ok ? (gScmi.dom[1].curKhz + 500u) / 1000u : 0u));
+                                                           : (gScmi.ok ? (gScmi.dom[1].current.khz() + 500u) / 1000u : 0u));
     s.gpuMhz        = static_cast<uint16_t>(gt.gpuMhz);
     s.gpuBusyPct    = gt.busyPct;
     s.pressure      = __atomic_load_n(&gGov.pressure, __ATOMIC_ACQUIRE);
@@ -953,7 +998,7 @@ static void sysTraceThread(void *, wait_result_t) {
         const uint32_t iv = (gTrace.intervalMs >= 50u && gTrace.intervalMs <= 2000u) ? gTrace.intervalMs : 200u;
         IOSleep(iv);
         if (__atomic_load_n(&gTrace.active, __ATOMIC_ACQUIRE) == 0u) break;
-        if (!__atomic_load_n(&gGov.running, __ATOMIC_ACQUIRE)) tsensReadAll();
+        if (!gGov.owner.occupied()) tsensReadAll();
         sysTraceSampleNow(nowMs());
     }
     thread_terminate(current_thread());
@@ -1007,25 +1052,16 @@ static void govInitDomains() {
         uint32_t ceilFloor = scmiLevelAtLeastKhz(ds.levels, ds.numLevels, thermalCeilFloorKhz(curProfile, d));
         gGov.tcap[d].init(topS, ceilFloor);
 
-        gGov.cfg[d].headroomPct         = gTuneRamp != 0u ? gTuneRamp : 145u;
-        gGov.cfg[d].uiFloorIdx          = scmiLevelAtLeastKhz(ds.levels, ds.numLevels, 1651200u);
-        gGov.cfg[d].yieldFloorIdx       = scmiLevelAtLeastKhz(ds.levels, ds.numLevels, 1267200u);
-        gGov.cfg[d].topSustainedIdx     = topS;
-        gGov.cfg[d].maxBoostIdx         = (ds.numLevels > 0u) ? (ds.numLevels - 1u) : 0u;
-        gGov.cfg[d].allowBoost          = (d == 1u); // Prime 3.53-3.80 GHz boost
-        gGov.cfg[d].boostMaxTempDeciC   = pol.boostMaxTempDeciC;
-        gGov.cfg[d].nonTouchSmooth      = false;     // T-4.3 hot-toggle (`freq smooth on|off`), default OFF
-        gGov.cfg[d].nonTouchHeadroomPct = 125u;
-        gGov.cfg[d].nonTouchMaxUpStep   = 2u;
+        cpuGovBindDomain(gGov.cfg[d], ds.levels, ds.numLevels, d, topS, pol.boostMaxTempDeciC);
 
         uint32_t curIdx = 0u;
         for (uint32_t i = 0; i < ds.numLevels; ++i) {
-            if (ds.levels[i].level == ds.curLevel) { curIdx = i; break; }
+            if (ds.levels[i].level == ds.current.level()) { curIdx = i; break; }
         }
         memset(&gGov.dom[d], 0, sizeof(gGov.dom[d]));
         gGov.dom[d].curIdx     = curIdx;
         gGov.dom[d].lastLimIdx = topS;
-        __atomic_store_n(&gGov.curMhz[d], (ds.curKhz + 500u) / 1000u, __ATOMIC_RELEASE);
+        __atomic_store_n(&gGov.curMhz[d], (ds.current.khz() + 500u) / 1000u, __ATOMIC_RELEASE);
     }
     gGov.shutdown.init();
     gGov.burstSt.init();
@@ -1055,11 +1091,16 @@ static void govInitDomains() {
 
 __attribute__((noinline))
 static void govHandleEmergencyShutdown(uint8_t reason, int32_t dieDeciC, int32_t batCentiC) {
+    // The battery loop can request this independently of the governor.
+    IOLock *lock = gScmi.locks.fast;
+    if (lock) IOLockLock(lock);
+    gGov.cpuGate.halt();
     for (uint32_t d = 0; d < kScmiMaxDomains; ++d) {
         (void)scmiFastSet(d, 0u);
         gGov.dom[d].curIdx = 0u;
         __atomic_store_n(&gGov.curMhz[d], gScmi.dom[d].levels[0].khz / 1000u, __ATOMIC_RELEASE);
     }
+    if (lock) IOLockUnlock(lock);
     int32_t dw = 0, df = 0;
     fmtDeci(dieDeciC, dw, df);
     sm8845_usbcon_printf(
@@ -1074,6 +1115,11 @@ extern "C" void opd2515_thermal_battery_off(int32_t batCentiC) { govHandleEmerge
 
 __attribute__((noinline))
 static void govTickOnce() {
+    // Capture both tickets before reading the load counters. The DDR
+    // client can stop and restart while this CPU worker remains live.
+    const uint32_t ddrTicket = gCoordControl.read();
+    const uint64_t measuredSession = (ddrTicket & 1u) ? opd2515_coord_session() : 0u;
+    const uint32_t cpuTicket = gGov.cpuGate.read();
     const uint64_t nowAbs = mach_absolute_time();
     const uint64_t spanAbs = (nowAbs > gGov.lastAbs) ? (nowAbs - gGov.lastAbs) : 1ULL;
     gGov.lastAbs = nowAbs;
@@ -1083,6 +1129,8 @@ static void govTickOnce() {
     // 1. Sample per-CPU busy (per-mille) via recount_processor_usage helper: cpu0..5 -> dom0, cpu6..7 -> dom1
     const bool forceSync = (__atomic_exchange_n(&gGov.wakeResyncReq, 0u, __ATOMIC_ACQ_REL) != 0u);
     uint32_t busiest[kScmiMaxDomains] = { 0u, 0u };
+    uint16_t coreBusy[8] = {};
+    static opd2515_coord::CpuWindow cpuWindows[kScmiMaxDomains] = {}; // single governor owner
     uint32_t sumBusyPm = 0u;
     const unsigned ncpu = ml_get_cpu_count();
     for (unsigned c = 0; c < ncpu && c < 8u; ++c) {
@@ -1091,6 +1139,7 @@ static void govTickOnce() {
         gGov.lastIdle[c] = idl;
         if (forceSync) continue;
         const uint32_t bpm = (spanAbs > di) ? static_cast<uint32_t>(((spanAbs - di) * 1000ULL) / spanAbs) : 0u;
+        coreBusy[c] = static_cast<uint16_t>(bpm);
         sumBusyPm += bpm;
         const uint32_t cl  = (c < 6u) ? 0u : 1u;
         if (bpm > busiest[cl]) busiest[cl] = bpm;
@@ -1260,8 +1309,16 @@ static void govTickOnce() {
                               agoMs > 0xffffffffULL ? 0xffffffffu : static_cast<uint32_t>(agoMs), off ? 1 : 0);
     }
 
+    if (forceSync || profileSwitched) gCoordControl.restart();
     bool burstActive = false;
-    if (__atomic_load_n(&gGov.freqGovOn, __ATOMIC_ACQUIRE) != 0u) {
+    // Keep the domain state and both FastChannel writes together. No
+    // firmware polling or mailbox acquisition is allowed under this lock.
+    IOLockLock(gScmi.locks.fast);
+    // Lock acquisition can span a whole screen or policy transition.
+    uint64_t session = !measuredSession || off || pacedOff || forceSync || profileSwitched ? 0u
+        : opd2515_coord::sameSession(measuredSession, opd2515_coord_session());
+    const bool scaling = __atomic_load_n(&gGov.freqGovOn, __ATOMIC_ACQUIRE) != 0u;
+    if (gGov.cpuGate.accept(cpuTicket, scaling, opd2515_lpm_is_sleeping())) {
         const bool swapMaskOn      = (__atomic_load_n(&opd2515_ui_swap_mask, __ATOMIC_ACQUIRE) != 0u);
         if (!off && (inputActive || (fastSwapActive && swapMaskOn))) {
             uint64_t uiHold = 0ULL;
@@ -1276,6 +1333,7 @@ static void govTickOnce() {
         const uint32_t bgCapPerfKhz = govTickBgCap(uiActive);
         const uint32_t diskKhz = gDiskFloor.step(static_cast<uint32_t>(sm8845_ufs_get_io_ops()), tickMs, gTuneDisk);
         const bool lowest = gGov.shutdown.latchedReason != 0u || blindNow != ThermalBlind::kSees;
+        if (lowest) session = 0u;
 
         // M2-A Fast-loop elastic burst (1-2s window at die < policy limit && shell < 41C) + G0 continuous-render floor
         InteractiveBurstConfig burstCfg = {};
@@ -1331,10 +1389,17 @@ static void govTickOnce() {
             const uint32_t tceil = screenOffCeiling(gScmi.dom[d].levels, gScmi.dom[d].numLevels,
                 rawThermCeil, pacedOff, d, darkMs);
             const uint32_t prev  = gGov.dom[d].curIdx;
+            const bool trackCpu = coordCpuAllowed(session, gTuneRamp, gGov.cfg[d]);
+            const uint32_t recentKhz = trackCpu || cpuWindows[d].epoch
+                ? cpuWindows[d].recent(trackCpu ? session : 0u, ms,
+                    coordRateKhz(gScmi.dom[d].levels, gScmi.dom[d].numLevels, prev,
+                        __atomic_load_n(&gGov.curMhz[d], __ATOMIC_ACQUIRE)),
+                    coreBusy + (d ? 6u : 0u), d ? 2u : 6u) : 0u;
             uint32_t next  = cpuGovStep(gScmi.dom[d].levels, gScmi.dom[d].numLevels,
                                         gGov.cfg[d], gGov.dom[d],
                                         busiest[d], domTemp[d], tceil, effShellCap,
-                                        p, uiActive, lowest, burstActive, burstCfg.maxDieDeciC);
+                                        p, uiActive, lowest, burstActive, burstCfg.maxDieDeciC,
+                                        trackCpu, recentKhz);
             if (d == 0u && renderFloorKhz != 0u && !lowest) {
                 uint32_t rf = scmiLevelAtLeastKhz(gScmi.dom[0].levels, gScmi.dom[0].numLevels, renderFloorKhz);
                 if (rf > gGov.dom[0].lastLimIdx) rf = gGov.dom[0].lastLimIdx;
@@ -1350,7 +1415,15 @@ static void govTickOnce() {
                 if (f > gGov.dom[d].lastLimIdx) f = gGov.dom[d].lastLimIdx;
                 if (next < f) gGov.dom[d].curIdx = next = f;
             }
-            if (cpuGovShouldWriteScmi(prev, next, gScmi.dom[d].levels[next].level, gScmi.dom[d].curLevel, forceSync)) {
+            if (trackCpu && !opd2515_coord::sameSession(session, opd2515_coord_session())) {
+                // A lock-free console toggle during the calculation invalidates
+                // the request. Still obey an immediately lower safety ceiling.
+                cpuWindows[d] = {};
+                next = prev < gGov.dom[d].lastLimIdx ? prev : gGov.dom[d].lastLimIdx;
+                cpuGovSyncDomainIdx(gGov.dom[d], next);
+                session = 0u;
+            }
+            if (cpuGovShouldWriteScmi(prev, next, gScmi.dom[d].levels[next].level, gScmi.dom[d].current.level(), forceSync)) {
                 if (scmiFastSet(d, next)) {
                     __atomic_store_n(&gGov.curMhz[d], (gScmi.dom[d].levels[next].khz + 500u) / 1000u, __ATOMIC_RELEASE);
                 }
@@ -1358,8 +1431,14 @@ static void govTickOnce() {
         }
     }
 
+    const bool stale = cpuTicket != gGov.cpuGate.read();
+    if (stale) __atomic_store_n(&gGov.wakeResyncReq, 1u, __ATOMIC_RELEASE);
+    IOLockUnlock(gScmi.locks.fast);
+    if (stale) return;
+
     // 3b. Wave 1/4 + M2-B CPU-only / multi-tier DDR/LLCC bandwidth auto-scaling.
-    govTickDdrAuto(busiest[0], busiest[1], sumBusyPm, uiActive, inputActive, burstActive);
+    govTickDdrAuto(ddrTicket, opd2515_coord::DdrSample::fromCpu(measuredSession, session),
+                   ms, busiest[0], busiest[1], sumBusyPm, uiActive, inputActive, burstActive);
 }
 
 static uint32_t gGovWakeEvt = 0u;
@@ -1367,7 +1446,7 @@ static volatile uint32_t gGovInShortSleep = 0u;
 static volatile uint64_t gGovLastInputWakeAbs = 0ULL;
 
 extern "C" void opd2515_gov_wake_on_input(uint64_t nowAbs) {
-    if (__atomic_load_n(&gGov.running, __ATOMIC_ACQUIRE) == 0u ||
+    if (!gGov.owner.live() ||
         __atomic_load_n(&gGov.freqGovOn, __ATOMIC_ACQUIRE) == 0u ||
         __atomic_load_n(&gGovInShortSleep, __ATOMIC_ACQUIRE) == 0u) {
         return;
@@ -1381,11 +1460,18 @@ extern "C" void opd2515_gov_wake_on_input(uint64_t nowAbs) {
 }
 
 static void govThreadMain(void *, wait_result_t) {
-    __atomic_store_n(&gGov.running, 1u, __ATOMIC_RELEASE);
+    gCoordControl.restart();
+    IOLockLock(gScmi.locks.fast);
     govInitDomains();
+    IOLockUnlock(gScmi.locks.fast);
+    if (!gGov.owner.publish()) { // stopped while starting
+        gGov.owner.release();
+        thread_terminate(current_thread());
+        return;
+    }
     sm8845_usbcon_printf("\r\n[s7] gov thread STARTED (freq=%u thermal=%u turbo=%u, 12ms tick)\r\n",
                          gGov.freqGovOn, gGov.thermGovOn, gGov.turboOn);
-    while (__atomic_load_n(&gGov.runRequested, __ATOMIC_ACQUIRE) != 0u) {
+    while (gGov.owner.live()) {
         if (opd2515_lpm_is_sleeping()) {
             IOSleep(250u);
         } else {
@@ -1394,15 +1480,22 @@ static void govThreadMain(void *, wait_result_t) {
             thread_block(THREAD_CONTINUE_NULL);
             __atomic_store_n(&gGovInShortSleep, 0u, __ATOMIC_RELEASE);
         }
-        if (__atomic_load_n(&gGov.runRequested, __ATOMIC_ACQUIRE) == 0u) break;
+        if (!gGov.owner.live()) break;
         govTickOnce();
     }
     notifyIopmThermal(0u);
-    __atomic_store_n(&gGov.running, 0u, __ATOMIC_RELEASE);
     sm8845_usbcon_printf("\r\n[s7] gov thread STOPPED (d0 chg=%u ui=%u, d1 chg=%u boost=%u)\r\n",
                          gGov.dom[0].changes, gGov.dom[0].uiFloorTicks,
                          gGov.dom[1].changes, gGov.dom[1].boostTicks);
+    gGov.owner.release();
     thread_terminate(current_thread());
+}
+
+static bool governorWanted() {
+    return gGov.owner.reserved() ||
+           __atomic_load_n(&gGov.freqGovOn, __ATOMIC_ACQUIRE) != 0u ||
+           __atomic_load_n(&gGov.thermGovOn, __ATOMIC_ACQUIRE) != 0u ||
+           __atomic_load_n(&gDdr.autoOn, __ATOMIC_ACQUIRE) != 0u;
 }
 
 static bool ensureGovThreadStarted() {
@@ -1411,26 +1504,89 @@ static bool ensureGovThreadStarted() {
         sm8845_usbcon_printf("\r\n[s7] REFUSED: FastChannel addresses not verified\r\n");
         return false;
     }
-    if (__atomic_load_n(&gGov.running, __ATOMIC_ACQUIRE) != 0u) return true;
-    __atomic_store_n(&gGov.runRequested, 1u, __ATOMIC_RELEASE);
-    thread_t th = nullptr;
-    if (kernel_thread_start(govThreadMain, nullptr, &th) != KERN_SUCCESS) {
-        __atomic_store_n(&gGov.runRequested, 0u, __ATOMIC_RELEASE);
-        return false;
-    }
-    thread_deallocate(th);
-    for (int i = 0; i < 50 && __atomic_load_n(&gGov.running, __ATOMIC_ACQUIRE) == 0u; ++i) IOSleep(10);
-    return __atomic_load_n(&gGov.running, __ATOMIC_ACQUIRE) != 0u;
+    return gGov.owner.ensure([] {
+        thread_t th = nullptr;
+        if (kernel_thread_start(govThreadMain, nullptr, &th) != KERN_SUCCESS) return false;
+        thread_deallocate(th);
+        return true;
+    }, [] { IOSleep(10); });
 }
 
 static void maybeStopGovThread() {
-    if (__atomic_load_n(&gGov.freqGovOn, __ATOMIC_ACQUIRE) != 0u ||
-        __atomic_load_n(&gGov.thermGovOn, __ATOMIC_ACQUIRE) != 0u ||
-        __atomic_load_n(&gDdr.autoOn, __ATOMIC_ACQUIRE) != 0u) {
-        return;
+    using Owner = opd2515_coord::GovernorOwner;
+    for (unsigned i = 0; i < 50; ++i) {
+        const uint32_t ticket = gGov.owner.snapshot();
+        if ((ticket & 3u) == Owner::Idle || governorWanted()) return;
+        if ((ticket & 3u) != Owner::Closing && gGov.owner.stop(ticket))
+            thread_wakeup(reinterpret_cast<event_t>(&gGovWakeEvt));
+        IOSleep(10);
     }
-    __atomic_store_n(&gGov.runRequested, 0u, __ATOMIC_RELEASE);
-    for (int i = 0; i < 50 && __atomic_load_n(&gGov.running, __ATOMIC_ACQUIRE) != 0u; ++i) IOSleep(10);
+}
+
+static bool enableCpuGovernor(bool freq) {
+    const bool ready = gGov.owner.activate(ensureGovThreadStarted, [&] {
+        gCoordControl.update(gGov.thermGovOn, 1u);
+        if (freq) {
+            IOLockLock(gScmi.locks.fast);
+            gGov.cpuGate.retire();
+            __atomic_store_n(&gGov.wakeResyncReq, 1u, __ATOMIC_RELEASE);
+            gCoordControl.update(gGov.freqGovOn, 1u);
+            IOLockUnlock(gScmi.locks.fast);
+        }
+    });
+    if (!ready) {
+        sm8845_usbcon_printf("\r\n[s7] governor unavailable, enable refused\r\n");
+        maybeStopGovThread();
+    }
+    return ready;
+}
+
+// Commit auto=0 only after both the interconnect and ACV are released.
+// An incoming pre-read rechecks autoOn under this same lock. A running DMA
+// defers the transition, and failure leaves the old worker responsible.
+__attribute__((noinline))
+static int disableDdrAuto() {
+    if (!gDdr.voteLock) return -2;
+    const uint64_t before = sm8845_ufs_get_io_ops();
+    IOLockLock(gDdr.voteLock);
+    __atomic_store_n(&gDdr.downshifting, 1u, __ATOMIC_SEQ_CST);
+    const uint32_t cur = __atomic_load_n(&gDdr.curKbps, __ATOMIC_ACQUIRE);
+    const bool unknown = __atomic_load_n(&gDdrPairUnknown, __ATOMIC_ACQUIRE) != 0u;
+    const bool acv = __atomic_load_n(&gDdr.acvCurMask, __ATOMIC_ACQUIRE) != 0u;
+    const bool busy = sm8845_ufs_get_inflight() != 0u || sm8845_ufs_get_io_ops() != before ||
+                      opd2515_lpm_is_sleeping() ||
+                      (!__atomic_load_n(&native_legacy_swap_accepted_count, __ATOMIC_ACQUIRE) &&
+                       (unknown || acv || cur > 4800000u));
+    const int rc = opd2515_coord::releaseAuto(cur, unknown, acv, busy,
+        [] { return ddrVotePairKbpsLocked(4800000u, 4800000u, true, true); },
+        [] { return ddrVoteAcvLocked(0u, true); },
+        __atomic_load_n(&gDdr.autoOn, __ATOMIC_ACQUIRE) != 0u);
+    if (!rc) gCoordControl.update(gDdr.autoOn, 0u);
+    __atomic_store_n(&gDdr.downshifting, 0u, __ATOMIC_SEQ_CST);
+    IOLockUnlock(gDdr.voteLock);
+    return rc;
+}
+
+__attribute__((noinline))
+static int setDdrAuto(bool on, bool manual) {
+    if (__atomic_exchange_n(&gDdr.changing, 1u, __ATOMIC_ACQ_REL)) return -16;
+    int rc = 0;
+    if (!on) {
+        for (unsigned i = 0; i < 21; ++i) {
+            rc = disableDdrAuto();
+            if (rc != -16 || i == 20) break;
+            IOSleep(10); // bounded retry outside the lock
+        }
+    } else if (manual || !__atomic_load_n(&gDdrAutoKeepOff, __ATOMIC_ACQUIRE)) {
+        if (!ddrEnsureProbed() || !gDdr.voteLock) rc = -2;
+        else if (!gGov.owner.activate(ensureGovThreadStarted, [] {
+            gCoordControl.update(gDdr.autoOn, 1u);
+        })) rc = -5;
+    }
+    if (!rc && manual) __atomic_store_n(&gDdrAutoKeepOff, on ? 0u : 1u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gDdr.changing, 0u, __ATOMIC_RELEASE);
+    if (!on || rc) maybeStopGovThread();
+    return rc;
 }
 
 // ============================================================================
@@ -1547,7 +1703,7 @@ static void dumpThermalGovStatus() {
     sm8845_usbcon_printf(
         "\r\n[thermal] gov=%u running=%u pressure=%u(die=%u,shell=%u) shell_gear=%d shell=%d.%dC peak_die=%d.%dC "
         "ceil=d0:%u/%u d1:%u/%u sd_latch=%u profile=%s ntc=%u(src=%s,b=%d.%d,o=%d.%d,err=%u)\r\n",
-        gGov.thermGovOn, gGov.running, gGov.pressure, gGov.diePressure, gGov.shellPressure,
+        gGov.thermGovOn, gGov.owner.live() ? 1u : 0u, gGov.pressure, gGov.diePressure, gGov.shellPressure,
         static_cast<int>(gGov.shellGear), sw, sf,
         pw, pf,
         gGov.tcap[0].pceilIdx, gGov.tcap[0].capIdx,
@@ -1568,13 +1724,13 @@ static void dumpFreq(bool showTable, bool showFc) {
                              gScmi.baseVer, gScmi.perfVer, gScmi.numDomains);
         return;
     }
-    const uint32_t perfMhz  = (gScmi.dom[0].curKhz + 500u) / 1000u;
-    const uint32_t primeMhz = (gScmi.dom[1].curKhz + 500u) / 1000u;
+    const uint32_t perfMhz  = (gScmi.dom[0].current.khz() + 500u) / 1000u;
+    const uint32_t primeMhz = (gScmi.dom[1].current.khz() + 500u) / 1000u;
     sm8845_usbcon_printf(
         "\r\n[freq] cpu_perf_mhz=%u (lvl=%u lim=%u..%u sust=%uMHz) cpu_prime_mhz=%u (lvl=%u lim=%u..%u sust=%uMHz) "
         "gov=%u turbo=%u busy=%u%%/%u%%\r\n",
-        perfMhz,  gScmi.dom[0].curLevel, gScmi.dom[0].minLimit, gScmi.dom[0].maxLimit, gScmi.dom[0].attr.sustainedKhz / 1000u,
-        primeMhz, gScmi.dom[1].curLevel, gScmi.dom[1].minLimit, gScmi.dom[1].maxLimit, gScmi.dom[1].attr.sustainedKhz / 1000u,
+        perfMhz,  gScmi.dom[0].current.level(), gScmi.dom[0].minLimit, gScmi.dom[0].maxLimit, gScmi.dom[0].attr.sustainedKhz / 1000u,
+        primeMhz, gScmi.dom[1].current.level(), gScmi.dom[1].minLimit, gScmi.dom[1].maxLimit, gScmi.dom[1].attr.sustainedKhz / 1000u,
         gGov.freqGovOn, gGov.turboOn, gGov.lastBusyPm[0] / 10u, gGov.lastBusyPm[1] / 10u);
 
     if (showTable) {
@@ -1612,15 +1768,21 @@ static void doFreqSetSingle(uint32_t d, uint32_t idx) {
         return;
     }
     const uint32_t targetMhz = (gScmi.dom[d].levels[idx].khz + 500u) / 1000u;
-    const bool ok = scmiFastSet(d, idx);
+    IOLockLock(gScmi.locks.fast);
+    gGov.cpuGate.retire();
+    const bool ok = !gGov.cpuGate.stopped() && scmiFastSet(d, idx);
+    IOLockUnlock(gScmi.locks.fast);
     IOSleep(2);
-    IOLockLock(gScmi.lock);
+    IOLockLock(gScmi.locks.mailbox);
     scmiRefreshCurLocked();
-    IOLockUnlock(gScmi.lock);
-    const uint32_t rbMhz = (gScmi.dom[d].curKhz + 500u) / 1000u;
+    IOLockUnlock(gScmi.locks.mailbox);
+    IOLockLock(gScmi.locks.fast);
+    const uint32_t rbMhz = (gScmi.dom[d].current.khz() + 500u) / 1000u;
     __atomic_store_n(&gGov.curMhz[d], rbMhz, __ATOMIC_RELEASE);
+    __atomic_store_n(&gGov.wakeResyncReq, 1u, __ATOMIC_RELEASE);
+    IOLockUnlock(gScmi.locks.fast);
     sm8845_usbcon_printf("\r\n[freq] set dom=%u idx=%u target=%uMHz ok=%u readback_lvl=%u readback=%uMHz\r\n",
-                         d, idx, targetMhz, ok ? 1u : 0u, gScmi.dom[d].curLevel, rbMhz);
+                         d, idx, targetMhz, ok ? 1u : 0u, gScmi.dom[d].current.level(), rbMhz);
 }
 
 // ============================================================================
@@ -1682,13 +1844,30 @@ static void dumpPmIdle(bool doProbe) {
         (unsigned long long)uiSk, (unsigned long long)fails, lastErr);
 }
 
+// gScmi.locks.fast serializes the last tick with parking (384 MHz) and restoring
+// both clusters (UEFI-equivalent 1651 MHz). No fixed drain delay is needed.
+__attribute__((noinline))
+static void restoreCpuLocked(bool park) {
+    gGov.cpuGate.retire();
+    __atomic_store_n(&opd2515_prime_ui_hint, 0u, __ATOMIC_RELAXED);
+    if (!gScmi.ok) return;
+    for (uint32_t d = 0; d < kScmiMaxDomains; ++d) {
+        const auto &ds = gScmi.dom[d];
+        const uint32_t idx = (park || gGov.cpuGate.stopped()) ? 0u
+            : scmiLevelAtLeastKhz(ds.levels, ds.numLevels, 1651200u);
+        if (!scmiFastSet(d, idx)) continue;
+        cpuGovSyncDomainIdx(gGov.dom[d], idx);
+        __atomic_store_n(&gGov.curMhz[d], (ds.levels[idx].khz + 500u) / 1000u, __ATOMIC_RELEASE);
+        gBounce[d] = {};
+    }
+}
+
 __attribute__((noinline))
 static void runPmSleep(uint32_t sec, bool useChgSusp) {
     if (sec < 3u) sec = 3u;
     if (sec > 60u) sec = 60u;
     sm8845_usbcon_printf("\r\n[pm] sleep ENTER dur=%us chg_susp=%u (OLED 0x28/0x10 + Touch pause + CPU 384MHz + GPU IFPC + PSCI C4 + usbcon quiet)\r\n",
                          sec, useChgSusp ? 1u : 0u);
-    const uint32_t prevFreqGov = __atomic_load_n(&gGov.freqGovOn, __ATOMIC_ACQUIRE);
     const uint32_t prevIdleMode = opd2515_psci_idle_get_mode();
     Opd2515GpuTelemetry gt0 = {};
     opd2515_gpu_get_telemetry(&gt0);
@@ -1700,19 +1879,13 @@ static void runPmSleep(uint32_t sec, bool useChgSusp) {
     opd2515_sensors_set_sleep(1);
     opd2515_dpu_set_panel_sleep(1);
 
-    // 2. Lock CPU Perf+Prime to 384 MHz (pause dynamic gov & wait 20ms so any in-flight govTickOnce exits)
-    if (prevFreqGov) {
-        __atomic_store_n(&gGov.freqGovOn, 0u, __ATOMIC_RELEASE);
-        IOSleep(20);
-    }
-    __atomic_store_n(&opd2515_prime_ui_hint, 0u, __ATOMIC_RELAXED);
+    // 2. The sleeping flag pauses the worker without dropping its client.
+    // A clock write already in progress must finish before parking.
     if (scmiProbeReadOnly()) {
-        (void)scmiFastSet(0u, 0u);
-        (void)scmiFastSet(1u, 0u);
-        cpuGovSyncDomainIdx(gGov.dom[0], 0u);
-        cpuGovSyncDomainIdx(gGov.dom[1], 0u);
-        __atomic_store_n(&gGov.curMhz[0], (gScmi.dom[0].levels[0].khz + 500u) / 1000u, __ATOMIC_RELEASE);
-        __atomic_store_n(&gGov.curMhz[1], (gScmi.dom[1].levels[0].khz + 500u) / 1000u, __ATOMIC_RELEASE);
+        IOLockLock(gScmi.locks.fast);
+        gCoordControl.restart();
+        restoreCpuLocked(true);
+        IOLockUnlock(gScmi.locks.fast);
     }
     opd2515_gpu_set_dcvs(1);
     opd2515_gpu_set_ifpc(1);
@@ -1776,23 +1949,12 @@ static void runPmSleep(uint32_t sec, bool useChgSusp) {
     (void)opd2515_psci_idle_set_mode(prevIdleMode);
     if (!gt0.ifpcOn) opd2515_gpu_set_ifpc(0);
     if (!gt0.dcvsOn) opd2515_gpu_set_dcvs(0);
-    // M2-P0: Always restore both clusters from 384 MHz to safe 1651 MHz & synchronize governor state
-    // BEFORE re-enabling freqGovOn so stale pre-sleep curIdx can NEVER leave Prime pinned at 384 MHz!
-    if (gScmi.ok) {
-        const uint32_t safe0 = scmiLevelAtLeastKhz(gScmi.dom[0].levels, gScmi.dom[0].numLevels, 1651200u);
-        const uint32_t safe1 = scmiLevelAtLeastKhz(gScmi.dom[1].levels, gScmi.dom[1].numLevels, 1651200u);
-        (void)scmiFastSet(0u, safe0);
-        (void)scmiFastSet(1u, safe1);
-        cpuGovSyncDomainIdx(gGov.dom[0], safe0);
-        cpuGovSyncDomainIdx(gGov.dom[1], safe1);
-        __atomic_store_n(&gGov.curMhz[0], (gScmi.dom[0].levels[safe0].khz + 500u) / 1000u, __ATOMIC_RELEASE);
-        __atomic_store_n(&gGov.curMhz[1], (gScmi.dom[1].levels[safe1].khz + 500u) / 1000u, __ATOMIC_RELEASE);
-        gBounce[0] = {};
-        gBounce[1] = {};
-    }
-    __atomic_store_n(&gGov.wakeResyncReq, 1u, __ATOMIC_RELEASE);
-    if (prevFreqGov) {
-        __atomic_store_n(&gGov.freqGovOn, 1u, __ATOMIC_RELEASE);
+    if (gScmi.locks.fast) {
+        IOLockLock(gScmi.locks.fast);
+        restoreCpuLocked(false);
+        gCoordControl.restart();
+        __atomic_store_n(&gGov.wakeResyncReq, 1u, __ATOMIC_RELEASE);
+        IOLockUnlock(gScmi.locks.fast);
     }
     opd2515_dpu_set_panel_sleep(0);
     opd2515_touch_set_sleep(0);
@@ -1929,12 +2091,11 @@ static void stage7Worker(void *, wait_result_t) {
     case kCmdThermalNtc:     opd2515_spmi_dump_thermal_ntc_ro(); break;
     case kCmdThermalNtcLive: opd2515_spmi_dump_thermal_ntc_live(); break;
     case kCmdThermalGovOn:
-        __atomic_store_n(&gGov.thermGovOn, 1u, __ATOMIC_RELEASE);
-        (void)ensureGovThreadStarted();
+        (void)enableCpuGovernor(false);
         dumpThermalGovStatus();
         break;
     case kCmdThermalGovOff:
-        __atomic_store_n(&gGov.thermGovOn, 0u, __ATOMIC_RELEASE);
+        gCoordControl.update(gGov.thermGovOn, 0u);
         maybeStopGovThread();
         dumpThermalGovStatus();
         break;
@@ -1944,37 +2105,23 @@ static void stage7Worker(void *, wait_result_t) {
     case kCmdFreqFc:         dumpFreq(false, true); break;
     case kCmdFreqSet:        doFreqSetSingle(a0, a1); break;
     case kCmdFreqGovOn:
-        // Safety rule: enabling CPU governor always enables thermal protection too!
-        __atomic_store_n(&gGov.thermGovOn, 1u, __ATOMIC_RELEASE);
-        __atomic_store_n(&gGov.wakeResyncReq, 1u, __ATOMIC_RELEASE);
-        __atomic_store_n(&gGov.freqGovOn, 1u, __ATOMIC_RELEASE);
-        if (!ensureGovThreadStarted()) {
-            __atomic_store_n(&gGov.freqGovOn, 0u, __ATOMIC_RELEASE);
-        }
+        (void)enableCpuGovernor(true); // publish thermal protection first
         dumpFreq(false, false);
         break;
     case kCmdFreqGovOff:
-        __atomic_store_n(&gGov.freqGovOn, 0u, __ATOMIC_RELEASE);
+        if (gScmi.locks.fast) {
+            IOLockLock(gScmi.locks.fast);
+            gCoordControl.update(gGov.freqGovOn, 0u);
+            restoreCpuLocked(false);
+            IOLockUnlock(gScmi.locks.fast);
+        }
         maybeStopGovThread();
-        IOSleep(20); // fence any in-flight govTickOnce before restoring safe clocks
-        __atomic_store_n(&opd2515_prime_ui_hint, 0u, __ATOMIC_RELAXED);
         // Only downshift DDR/ACV here if ddr_auto is NOT active (ddr_auto stays independently alive!)
         if (__atomic_load_n(&gDdr.autoOn, __ATOMIC_ACQUIRE) == 0u &&
             __atomic_load_n(&native_legacy_swap_accepted_count, __ATOMIC_ACQUIRE) > 0u) {
             if (__atomic_load_n(&gDdr.acvCurMask, __ATOMIC_ACQUIRE) != 0u) {
                 (void)ddrVoteAcv(0u, true);
             }
-        }
-        // Restore safe UEFI-equivalent 1651 MHz on both domains when stopping governor
-        if (gScmi.ok) {
-            const uint32_t safe0 = scmiLevelAtLeastKhz(gScmi.dom[0].levels, gScmi.dom[0].numLevels, 1651200u);
-            const uint32_t safe1 = scmiLevelAtLeastKhz(gScmi.dom[1].levels, gScmi.dom[1].numLevels, 1651200u);
-            (void)scmiFastSet(0u, safe0);
-            (void)scmiFastSet(1u, safe1);
-            cpuGovSyncDomainIdx(gGov.dom[0], safe0);
-            cpuGovSyncDomainIdx(gGov.dom[1], safe1);
-            __atomic_store_n(&gGov.curMhz[0], (gScmi.dom[0].levels[safe0].khz + 500u) / 1000u, __ATOMIC_RELEASE);
-            __atomic_store_n(&gGov.curMhz[1], (gScmi.dom[1].levels[safe1].khz + 500u) / 1000u, __ATOMIC_RELEASE);
         }
         dumpFreq(false, false);
         break;
@@ -2068,39 +2215,16 @@ static void stage7Worker(void *, wait_result_t) {
         sm8845_usbcon_printf("\r\n[ddr] fp(MC4+SH5) kbps=%u rc=%d\r\n", a0, rc);
         break;
     }
-    case kCmdDdrAutoOn: {
+    case kCmdDdrAutoOn:
+    case kCmdDdrAutoOff: {
+        const bool on = cmd == kCmdDdrAutoOn;
         const uint32_t swaps = __atomic_load_n(&native_legacy_swap_accepted_count, __ATOMIC_ACQUIRE);
-        if (swaps == 0u || !ddrEnsureProbed()) {
-            sm8845_usbcon_printf("\r\n[ddr] auto REFUSED (need SwapEnd>0 cur=%u and MC0/SH0 probed)\r\n", swaps);
-            dumpDdrStatus();
-            break;
-        }
-        __atomic_store_n(&gDdr.pendingOffDownshift, 0u, __ATOMIC_RELEASE);
-        __atomic_store_n(&gDdr.autoOn, 1u, __ATOMIC_RELEASE);
-        (void)ensureGovThreadStarted();
-        sm8845_usbcon_printf("\r\n[ddr] auto ON (cpu_only: lazy idle -> 16.5G >=85%% CPU / 60ms, defers to GMU when GPU>=25%%, safe floor 4.8G)\r\n");
+        const int rc = (on && !swaps) ? -2 : setDdrAuto(on, true);
+        sm8845_usbcon_printf("\r\n[ddr] auto requested=%u active=%u swaps=%u rc=%d\r\n",
+                             on ? 1u : 0u, __atomic_load_n(&gDdr.autoOn, __ATOMIC_ACQUIRE), swaps, rc);
         dumpDdrStatus();
         break;
     }
-    case kCmdDdrAutoOff:
-        __atomic_store_n(&gDdr.autoOn, 0u, __ATOMIC_RELEASE);
-        __atomic_store_n(&gDdr.pendingOffDownshift, 1u, __ATOMIC_RELEASE);
-        if (__atomic_load_n(&gGov.running, __ATOMIC_ACQUIRE) != 0u) {
-            IOSleep(20); // allow govTickOnce() to cleanly release 16.5G -> 4.8G race-free
-        } else if (__atomic_exchange_n(&gDdr.pendingOffDownshift, 0u, __ATOMIC_ACQ_REL) != 0u &&
-                   __atomic_load_n(&native_legacy_swap_accepted_count, __ATOMIC_ACQUIRE) > 0u) {
-            if (__atomic_load_n(&gDdr.acvCurMask, __ATOMIC_ACQUIRE) != 0u) {
-                (void)ddrVoteAcv(0u, true);
-            }
-            if (ddrOffShouldRelease(__atomic_load_n(&gDdr.curKbps, __ATOMIC_ACQUIRE)) &&
-                ddrVoteKbps(4800000u, true, true) == 0) {
-                gDdr.autoSt = { 0, 0u, 0u };
-                __atomic_store_n(&gDdr.state, 0, __ATOMIC_RELEASE);
-            }
-        }
-        maybeStopGovThread();
-        dumpDdrStatus();
-        break;
     case kCmdSysTraceStart: {
         __atomic_store_n(&gTrace.active, 0u, __ATOMIC_RELEASE);
         IOSleep(20);
@@ -2144,6 +2268,21 @@ static void dispatchStage7(uint32_t cmd, uint32_t a0 = 0u, uint32_t a1 = 0u) {
 }
 
 static int parseStage7Cmd(const char *line) {
+    if (strcmp(line, "freq coord") == 0 || strcmp(line, "freq coord status") == 0 ||
+        strcmp(line, "freq coord on") == 0 || strcmp(line, "freq coord off") == 0) {
+        if (strcmp(line, "freq coord on") == 0) gCoordControl.set(true);
+        if (strcmp(line, "freq coord off") == 0) gCoordControl.set(false);
+        sm8845_usbcon_printf("\r\n[coord] enabled=%u eligible=%u perf_mhz=%u prime_mhz=%u ddr_kbps=%u gpu_last_request_mhz=%u "
+                             "pair_errors=%u repair_errors=%u acv_errors=%u\r\n",
+                             gCoordControl.read() & 1u, opd2515_coord_session() ? 1u : 0u,
+                             __atomic_load_n(&gGov.curMhz[0], __ATOMIC_ACQUIRE),
+                             __atomic_load_n(&gGov.curMhz[1], __ATOMIC_ACQUIRE),
+                             __atomic_load_n(&gDdr.curKbps, __ATOMIC_ACQUIRE), opd2515_gpu_coord_last_mhz(),
+                             __atomic_load_n(&gDdrPairErrors, __ATOMIC_RELAXED),
+                             __atomic_load_n(&gDdrRepairErrors, __ATOMIC_RELAXED),
+                             __atomic_load_n(&gDdrAcvErrors, __ATOMIC_RELAXED));
+        return 1;
+    }
     if (strcmp(line, "thermal") == 0)            { dispatchStage7(kCmdThermal); return 1; }
     if (strcmp(line, "thermal all") == 0)        { dispatchStage7(kCmdThermalAll); return 1; }
     if (strcmp(line, "thermal ntc") == 0)        { dispatchStage7(kCmdThermalNtc); return 1; }
@@ -2356,9 +2495,9 @@ static int parseStage7Cmd(const char *line) {
         const char *p = line + 13;
         while (*p == ' ') p++;
         if (strcmp(p, "on") == 0 || strcmp(p, "1") == 0) {
-            __atomic_store_n(&gDdr.multiTierOn, 1u, __ATOMIC_RELEASE);
+            gCoordControl.update(gDdr.multiTierOn, 1u);
         } else if (strcmp(p, "off") == 0 || strcmp(p, "0") == 0) {
-            __atomic_store_n(&gDdr.multiTierOn, 0u, __ATOMIC_RELEASE);
+            gCoordControl.update(gDdr.multiTierOn, 0u);
         }
         sm8845_usbcon_printf("\r\n[ddr] multitier=%u (4.8/9.6/12.8/16.5 GB/s; UFS>=9.6G Dekker intact)\r\n",
                              __atomic_load_n(&gDdr.multiTierOn, __ATOMIC_ACQUIRE));
@@ -2468,7 +2607,7 @@ static int parseStage7Cmd(const char *line) {
             uint32_t v = parseU32(p);
             if (v >= 105u && v <= 160u) {
                 for (uint32_t d = 0; d < kScmiMaxDomains; ++d) {
-                    __atomic_store_n(&gGov.cfg[d].headroomPct, v, __ATOMIC_RELEASE);
+                    gCoordControl.update(gGov.cfg[d].headroomPct, v);
                 }
             }
         }
@@ -2481,15 +2620,15 @@ static int parseStage7Cmd(const char *line) {
         while (*p == ' ') p++;
         if (strcmp(p, "on") == 0 || strcmp(p, "1") == 0) {
             for (uint32_t d = 0; d < kScmiMaxDomains; ++d) {
-                gGov.cfg[d].nonTouchSmooth = true;
+                if (__atomic_exchange_n(&gGov.cfg[d].nonTouchSmooth, true, __ATOMIC_ACQ_REL) != true) gCoordControl.restart();
             }
         } else if (strcmp(p, "off") == 0 || strcmp(p, "0") == 0) {
             for (uint32_t d = 0; d < kScmiMaxDomains; ++d) {
-                gGov.cfg[d].nonTouchSmooth = false;
+                if (__atomic_exchange_n(&gGov.cfg[d].nonTouchSmooth, false, __ATOMIC_ACQ_REL) != false) gCoordControl.restart();
             }
         }
         sm8845_usbcon_printf("\r\n[freq] smooth=%u (nt_headroom=%u%% nt_max_step=%u; touch uiActive unchanged)\r\n",
-                             gGov.cfg[0].nonTouchSmooth ? 1u : 0u,
+                             __atomic_load_n(&gGov.cfg[0].nonTouchSmooth, __ATOMIC_ACQUIRE) ? 1u : 0u,
                              gGov.cfg[0].nonTouchHeadroomPct,
                              gGov.cfg[0].nonTouchMaxUpStep);
         return 1;
@@ -2546,6 +2685,22 @@ static int parseStage7Cmd(const char *line) {
 
 } // namespace
 
+extern "C" void opd2515_coord_restart(void) { gCoordControl.restart(); }
+
+extern "C" int opd2515_thermal_halted(void) { return gGov.cpuGate.stopped() ? 1 : 0; }
+
+extern "C" uint64_t opd2515_coord_session(void) {
+    const uint32_t control = gCoordControl.read();
+    if (!(control & 1u) || gGov.cpuGate.stopped()) return 0u;
+    const bool permitted = gGov.owner.live() &&
+        __atomic_load_n(&gGov.freqGovOn, __ATOMIC_ACQUIRE) && __atomic_load_n(&gGov.thermGovOn, __ATOMIC_ACQUIRE) &&
+        __atomic_load_n(&gDdr.autoOn, __ATOMIC_ACQUIRE) && __atomic_load_n(&gDdr.multiTierOn, __ATOMIC_ACQUIRE) &&
+        !__atomic_load_n(&gGov.pressure, __ATOMIC_ACQUIRE) &&
+        __atomic_load_n(&gGov.blind, __ATOMIC_ACQUIRE) == ThermalBlind::kSees &&
+        __atomic_load_n(&gPowerMode, __ATOMIC_ACQUIRE) != kPowerSaver && !opd2515_buttons_is_screen_off() && !opd2515_lpm_is_sleeping();
+    return opd2515_coord::session(control, opd2515_buttons_screen_epoch(), permitted);
+}
+
 extern "C" uint8_t opd2515_thermal_get_pressure(void) {
     return __atomic_load_n(&gGov.pressure, __ATOMIC_ACQUIRE);
 }
@@ -2599,7 +2754,7 @@ extern "C" int opd2515_power_saver_on(void) { return gPowerMode == kPowerSaver ?
 
 extern "C" int opd2515_power_mode_set(uint32_t mode) {
     if (mode > kPowerNone) return -1;
-    gPowerMode = mode;
+    gCoordControl.update(gPowerMode, mode);
     powerModeApply();
     return 0;
 }
@@ -2620,7 +2775,8 @@ static void tuneWall(uint32_t v) {
 static void tuneOff(uint32_t v) { __atomic_store_n(&gGov.shutdown.dieThresholdDeciC, dieOffDeciC(v), __ATOMIC_RELEASE); }
 static void tuneMode(uint32_t) { powerModeApply(); }
 static void tuneRamp(uint32_t v) {
-    for (uint32_t d = 0; d < kScmiMaxDomains; ++d) __atomic_store_n(&gGov.cfg[d].headroomPct, v != 0u ? v : 145u, __ATOMIC_RELEASE);
+    gCoordControl.restart(); // an explicit 145 is still a user override
+    for (uint32_t d = 0; d < kScmiMaxDomains; ++d) gCoordControl.update(gGov.cfg[d].headroomPct, v != 0u ? v : 145u);
 }
 static void tuneBg(uint32_t v) {   // 1 = no limit for background work
     __atomic_store_n(&gGov.bgCapKhz, v > 1u ? v * 1000u : BgCapConfig{}.capKhz, __ATOMIC_RELEASE);
@@ -2676,36 +2832,8 @@ extern "C" uint32_t opd2515_ddr_get_auto(void) {
     return __atomic_load_n(&gDdr.autoOn, __ATOMIC_ACQUIRE);
 }
 
-static volatile uint32_t gDdrAutoKeepOff = 0u;   // switched off by somebody: the start of the drivers' own policy leaves it so
 extern "C" int opd2515_ddr_set_auto(uint32_t on) {
-    if (on > 1u) return -1;
-    __atomic_store_n(&gDdrAutoKeepOff, on == 0u ? 1u : 0u, __ATOMIC_RELEASE);
-    if (on == 0u) {
-        __atomic_store_n(&gDdr.autoOn, 0u, __ATOMIC_RELEASE);
-        __atomic_store_n(&gDdr.pendingOffDownshift, 1u, __ATOMIC_RELEASE);
-        if (__atomic_load_n(&gGov.running, __ATOMIC_ACQUIRE) == 0u) {
-            if (__atomic_exchange_n(&gDdr.pendingOffDownshift, 0u, __ATOMIC_ACQ_REL) != 0u &&
-                __atomic_load_n(&native_legacy_swap_accepted_count, __ATOMIC_ACQUIRE) > 0u) {
-                if (__atomic_load_n(&gDdr.acvCurMask, __ATOMIC_ACQUIRE) != 0u) {
-                    (void)ddrVoteAcv(0u, true);
-                }
-                if (ddrOffShouldRelease(__atomic_load_n(&gDdr.curKbps, __ATOMIC_ACQUIRE)) &&
-                    ddrVoteKbps(4800000u, true, true) == 0) {
-                    gDdr.autoSt = { 0, 0u, 0u };
-                    __atomic_store_n(&gDdr.state, 0, __ATOMIC_RELEASE);
-                }
-            }
-        } else {
-            IOSleep(20);
-        }
-        maybeStopGovThread();
-        return 0;
-    }
-    if (!ddrEnsureProbed()) return -2;
-    __atomic_store_n(&gDdr.pendingOffDownshift, 0u, __ATOMIC_RELEASE);
-    __atomic_store_n(&gDdr.autoOn, 1u, __ATOMIC_RELEASE);
-    (void)ensureGovThreadStarted();
-    return 0;
+    return on > 1u ? -1 : setDdrAuto(on != 0u, true);
 }
 
 extern "C" int32_t opd2515_thermal_get_gpu_deci(void) {
@@ -2764,9 +2892,9 @@ extern "C" void opd2515_thermal_get_cpu_state(uint32_t *outPerfMhz,
                                               uint32_t *outDdrKbps) {
     const uint32_t gov = __atomic_load_n(&gGov.freqGovOn, __ATOMIC_ACQUIRE);
     const uint32_t perf = gov ? __atomic_load_n(&gGov.curMhz[0], __ATOMIC_ACQUIRE)
-                              : (gScmi.ok ? ((gScmi.dom[0].curKhz + 500u) / 1000u) : 0u);
+                              : (gScmi.ok ? ((gScmi.dom[0].current.khz() + 500u) / 1000u) : 0u);
     const uint32_t prime = gov ? __atomic_load_n(&gGov.curMhz[1], __ATOMIC_ACQUIRE)
-                               : (gScmi.ok ? ((gScmi.dom[1].curKhz + 500u) / 1000u) : 0u);
+                               : (gScmi.ok ? ((gScmi.dom[1].current.khz() + 500u) / 1000u) : 0u);
     if (outPerfMhz)  *outPerfMhz  = perf;
     if (outPrimeMhz) *outPrimeMhz = prime;
     if (outGovOn)    *outGovOn    = gov ? 1u : 0u;
@@ -2811,23 +2939,16 @@ static void stage7AutoEnableThread(void *, wait_result_t) {
     IOSleep(75000);
     const uint32_t lvl = __atomic_load_n(&gStage7BootLevel, __ATOMIC_ACQUIRE);
     sm8845_usbcon_printf("\r\n[s7] opd-stage7=%u auto-activating verified Stage 7 policy...\r\n", lvl);
-    __atomic_store_n(&gGov.thermGovOn, 1u, __ATOMIC_RELEASE);
-    __atomic_store_n(&gGov.freqGovOn, 1u, __ATOMIC_RELEASE);
-    (void)ensureGovThreadStarted();
-    opd2515_wall_apply();
-    opd2515_gpu_set_dcvs(1);
-    if (lvl >= 2u) {
-        opd2515_gpu_set_ifpc(1);
-        (void)opd2515_psci_idle_set_mode(1u); // C4 core retention
-        // Wave 1 T1.2 + Wave 2 T2.1: enable CPU-only decoupled DDR auto + ACV BIT(2) perfmode
-        if (ddrEnsureProbed()) {
-            __atomic_store_n(&gDdr.acvAutoMask, DdrCpuAutoConfig{}.acvPerfMask, __ATOMIC_RELEASE);   // also for a later ddr_auto=1
-            if (__atomic_load_n(&gDdrAutoKeepOff, __ATOMIC_ACQUIRE) == 0u) {
-                __atomic_store_n(&gDdr.pendingOffDownshift, 0u, __ATOMIC_RELEASE);
-                __atomic_store_n(&gDdr.autoOn, 1u, __ATOMIC_RELEASE);
-            }
+    (void)opd2515_coord::startStage7(opd2515_wall_apply, [] { return enableCpuGovernor(true); }, [&] {
+        opd2515_gpu_set_dcvs(1);
+        if (lvl >= 2u) {
+            opd2515_gpu_set_ifpc(1);
+            (void)opd2515_psci_idle_set_mode(1u); // C4 core retention
+            __atomic_store_n(&gDdr.acvAutoMask, DdrCpuAutoConfig{}.acvPerfMask, __ATOMIC_RELEASE);
+            const int rc = setDdrAuto(true, false);
+            if (rc) sm8845_usbcon_printf("\r\n[s7] DDR auto unavailable rc=%d\r\n", rc);
         }
-    }
+    });
     thread_terminate(current_thread());
 }
 
@@ -2835,8 +2956,10 @@ extern "C" void opd2515_thermal_power_init(void) {
     static bool sInit = false;
     if (sInit) return;
     sInit = true;
-    gScmi.lock = IOLockAlloc();
+    gScmi.locks.mailbox = IOLockAlloc();
+    gScmi.locks.fast = IOLockAlloc();
     gDdr.voteLock = IOLockAlloc();
+    for (auto &cfg : gGov.cfg) cpuGovInitControls(cfg, gTuneRamp);
     opd2515_sensor_hid_init();
     gGov.turboOn = 1u; // Ready when user hot-toggles `freq gov on` (governor itself defaults OFF at boot!)
     gGov.burstOn = 1u; // Phase 2 M2-A (E3 ABBA verified): dual-loop 3.1-3.8GHz burst + G0 render floor (hot-toggle `freq burst off`)

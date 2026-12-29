@@ -7,6 +7,7 @@
 #include <string.h>
 
 #include "Opd2515BatteryWatch.h"
+#include "Opd2515Coord.h"
 
 // Zero-kernel-dependency Stage 7A/7B.1/P2 protocol & telemetry codecs shared by:
 //   - board/opd2515/package/Opd2515ThermalPower.cpp (TSENS-v2 RO, SCMI 0x13 RO, sys snap)
@@ -882,6 +883,38 @@ struct CpuGovConfig {
     uint32_t nonTouchMaxUpStep;   // max non-touch upward OPP step/tick when nonTouchSmooth=true (default 2)
 };
 
+// Bind controls once before registering commands. A worker restart only
+// rebuilds the level-dependent fields, never the user's manual overrides.
+inline void cpuGovInitControls(CpuGovConfig &cfg, uint32_t ramp) {
+    cfg.headroomPct = ramp ? ramp : 145u;
+    cfg.nonTouchSmooth = false;
+    cfg.nonTouchHeadroomPct = 125u;
+    cfg.nonTouchMaxUpStep = 2u;
+}
+
+inline void cpuGovBindDomain(CpuGovConfig &cfg, const ScmiPerfLevel *levels, uint32_t n,
+                             uint32_t domain, uint32_t sustained, int32_t maxTempDeciC) {
+    cfg.uiFloorIdx = scmiLevelAtLeastKhz(levels, n, 1651200u);
+    cfg.yieldFloorIdx = scmiLevelAtLeastKhz(levels, n, 1267200u);
+    cfg.topSustainedIdx = sustained;
+    cfg.maxBoostIdx = n ? n - 1u : 0u;
+    cfg.allowBoost = domain == 1u;
+    cfg.boostMaxTempDeciC = maxTempDeciC;
+}
+
+// curMhz is rounded for telemetry. Recover the exact confirmed OPP rather
+// than converting that rounded number back to kHz and ratcheting up at 80%.
+inline uint32_t coordRateKhz(const ScmiPerfLevel *levels, uint32_t n, uint32_t idx, uint32_t mhz) {
+    if (!levels || idx >= n || !mhz) return 0;
+    const uint32_t rate = levels[idx].khz;
+    return (static_cast<uint64_t>(rate) + 500u) / 1000u == mhz ? rate : 0u;
+}
+
+inline bool coordCpuAllowed(uint64_t session, uint32_t ramp, const CpuGovConfig &cfg) {
+    return session && !ramp && __atomic_load_n(&cfg.headroomPct, __ATOMIC_ACQUIRE) == 145u &&
+           !__atomic_load_n(&cfg.nonTouchSmooth, __ATOMIC_ACQUIRE);
+}
+
 // A locked display must not boost for compositor swaps. Keep enough headroom
 // for audio, networking and wake, and respect lower thermal ceilings.
 // With the screen dark: 1.2 GHz. With `s6 tune cpu.dark 1` work that goes on (an export, a download being unpacked) gets the clocks Android's urcc
@@ -1259,7 +1292,8 @@ inline uint32_t cpuGovStep(const ScmiPerfLevel *levels, uint32_t numLevels,
                            uint32_t thermalCeilIdx, uint32_t shellCapIdx,
                            uint8_t pressure, bool uiActive, bool shutdownLatched,
                            bool burstActive = false,
-                           int32_t elasticMaxTempDeciC = 950) {
+                           int32_t elasticMaxTempDeciC = 950, bool coordinated = false,
+                           uint32_t recentKhz = 0u) {
     if (numLevels == 0u) return 0u;
     const uint32_t maxIdx = numLevels - 1u;
     uint32_t lim = cfg.topSustainedIdx;
@@ -1268,7 +1302,8 @@ inline uint32_t cpuGovStep(const ScmiPerfLevel *levels, uint32_t numLevels,
     if (shellCapIdx < lim)    lim = shellCapIdx;
     if (shutdownLatched)      lim = 0u;
 
-    const bool smooth = cfg.nonTouchSmooth && !uiActive && !burstActive;
+    const bool tunedSmooth = __atomic_load_n(&cfg.nonTouchSmooth, __ATOMIC_ACQUIRE);
+    const bool smooth = tunedSmooth && !uiActive && !burstActive;
 
     // Prime 3.53-3.80 GHz Boost:
     // - Normal path: cool (< boostMaxTempDeciC), uncapped, pressure==0, busy > 82%.
@@ -1295,11 +1330,17 @@ inline uint32_t cpuGovStep(const ScmiPerfLevel *levels, uint32_t numLevels,
     const uint32_t effHeadroom =
         (smooth && cfg.nonTouchHeadroomPct >= 105u && cfg.nonTouchHeadroomPct <= 160u)
             ? cfg.nonTouchHeadroomPct
-            : cfg.headroomPct;
+            : __atomic_load_n(&cfg.headroomPct, __ATOMIC_ACQUIRE);
     uint64_t wantKhz = (curKhz * static_cast<uint64_t>(busyPm) * static_cast<uint64_t>(effHeadroom)) / 100000ULL;
     // Fast burst ramp: at >=75% busy (cold launch, dyld/cs-lazy, HEIC decode) or elastic burst,
     // jump at least 2x instead of creeping 1 OPP step per tick out of low clocks.
-    if (!smooth && (busyPm >= 750u || (burstActive && busyPm >= 550u)) && wantKhz < curKhz * 2ULL) {
+    const bool useLoad = coordinated && !tunedSmooth;
+    if (useLoad) {
+        wantKhz = opd2515_coord::cpuKhz(levels[curIdx].khz, busyPm, levels[lim].khz);
+        if (recentKhz > wantKhz) wantKhz = recentKhz; // OPP selection below stops at lim
+    }
+    if ((!useLoad || uiActive || burstActive) && !smooth &&
+        (busyPm >= 750u || (burstActive && busyPm >= 550u)) && wantKhz < curKhz * 2ULL) {
         wantKhz = curKhz * 2ULL;
     }
 
@@ -1313,7 +1354,7 @@ inline uint32_t cpuGovStep(const ScmiPerfLevel *levels, uint32_t numLevels,
 
     // UI Floor Boost (touch / display swap / HID key) OR heavy burst launch floor (>=75% busy),
     // yielding under thermal pressure. Eliminates the 384 MHz -> 2.19 GHz multi-tick cold-start lag.
-    if ((uiActive || burstActive || (!smooth && busyPm >= 750u)) && cfg.uiFloorIdx > 0u && pressure < 2u && !shutdownLatched) {
+    if ((uiActive || burstActive || (!useLoad && !smooth && busyPm >= 750u)) && cfg.uiFloorIdx > 0u && pressure < 2u && !shutdownLatched) {
         uint32_t f = (cfg.uiFloorIdx < lim) ? cfg.uiFloorIdx : lim;
         if (pressure == 1u && f > cfg.yieldFloorIdx) f = cfg.yieldFloorIdx;
         if (next < f) {
@@ -1361,7 +1402,8 @@ struct GpuDcvsState {
     uint32_t maxOpp;          // 17 on Adreno 829
     uint32_t idleOpp;         // 1 (195 MHz)
     uint32_t uiFloorOpp;      // 5 (589 MHz)
-    uint32_t thermalCapOpp;   // 1..maxOpp
+    uint32_t thermalCapOpp;   // local sensor hysteresis, 1..maxOpp
+    uint32_t pressureCapOpp;  // chassis, die or blind-sensor table for this tick
     uint8_t  downStreak;
     uint8_t  holdTicks;
     uint8_t  lastBusyPct;
@@ -1379,6 +1421,7 @@ struct GpuDcvsState {
         idleOpp            = 1u;
         uiFloorOpp         = (uiFloor <= maxO) ? uiFloor : maxO;
         thermalCapOpp      = maxO;
+        pressureCapOpp     = maxO;
         downStreak         = 0u;
         holdTicks          = 0u;
         lastBusyPct        = 0u;
@@ -1399,10 +1442,119 @@ inline uint32_t gpuOppForMhz(const uint32_t *oppMhz, uint32_t maxOpp, uint64_t t
     return l;
 }
 
+// Preserve the original legacy defaults and the profile-specific cap at
+// pressure zero. The table is independent of local GPU sensor hysteresis.
+inline uint32_t gpuPressureLimit(const uint32_t *mhz, uint32_t maxOpp, uint8_t pressure,
+                                 const uint32_t *table) {
+    if (!table && !pressure) return maxOpp;
+    const uint8_t i = pressure > 3u ? 3u : pressure;
+    const uint32_t cap = table ? table[i] : (i == 3u ? 403u : i == 2u ? 646u : 795u);
+    if (!cap || !maxOpp) return maxOpp;
+    uint32_t limit = 1u;
+    for (uint32_t k = 1u; k <= maxOpp; ++k)
+        if (mhz[k] <= cap) limit = k;
+    return limit;
+}
+
+// Only the governor mutates the prediction after a frame wakes the GPU.
+// Cross-thread wakeups publish the acknowledged OPP through the HFI path.
+inline void gpuSyncWake(GpuDcvsState &st, uint32_t confirmed) {
+    if (confirmed && confirmed <= st.maxOpp) st.curOpp = confirmed;
+    st.idleMs = st.fullRunMs = 0;
+    st.holdTicks = st.downStreak = 0;
+}
+
+inline bool gpuCanDropBandwidth(uint32_t sampled, uint32_t issued, uint32_t retired) {
+    return sampled == issued && issued == retired;
+}
+
+inline uint32_t gpuEffectiveLimit(const GpuDcvsState &st, uint32_t liveLimit) {
+    uint32_t limit = st.thermalCapOpp;
+    if (st.pressureCapOpp && st.pressureCapOpp < limit) limit = st.pressureCapOpp;
+    if (liveLimit && liveLimit < limit) limit = liveLimit;
+    return limit;
+}
+
+// The worker predicts the OPP before waiting for HFI. Revalidate the
+// policy, screen and acknowledged level inside the submission lock.
+template<typename Send>
+inline opd2515_coord::Submission gpuSubmitVote(GpuDcvsState &st, uint32_t previous,
+        uint32_t target, uint32_t confirmed, uint64_t sampled, uint64_t current,
+        bool eligible, bool running, bool halted, Send send, uint32_t liveLimit = 0u,
+        bool woke = false) {
+    using Result = opd2515_coord::Submission;
+    // Manual votes have no prediction to undo. DCVS restoration uses the
+    // guarded path below, including after a failed firmware request.
+    if (halted && !previous) return Result::Cancelled;
+    if (!previous) return send(false, target) ? Result::Applied : Result::Failed;
+    const uint32_t limit = gpuEffectiveLimit(st, liveLimit);
+    const bool expired = woke || (sampled && (!running || !eligible ||
+        !opd2515_coord::sameSession(sampled, current) || confirmed != previous));
+    const bool normal = !halted && !expired && !(running && limit && target > limit);
+    if (normal) {
+        if (send(false, target)) return Result::Applied;
+        // A rejected bandwidth-only update has no clock prediction to
+        // undo. Keep the hysteresis earned by this load sample.
+        if (target == previous && confirmed == previous) return Result::Failed;
+    }
+
+    // A policy transition cannot revoke an independent thermal ceiling.
+    // Discard the predicted change first, including its performance vote.
+    st.curOpp = confirmed && confirmed <= st.maxOpp ? confirmed : previous;
+    if (target != previous && st.changes) --st.changes;
+    st.holdTicks = 0u;
+    st.downStreak = 0u;
+    if (!running || !target || !limit || confirmed <= limit || confirmed > st.maxOpp)
+        return normal ? Result::Failed : Result::Cancelled;
+    if (normal) return Result::ThermalFailed;
+    const uint32_t safe = target < limit ? target : limit;
+    if (!send(true, safe)) return Result::ThermalFailed;
+    st.curOpp = safe;
+    ++st.changes;
+    return Result::Applied;
+}
+
+inline bool gpuNeedsRecovery(opd2515_coord::Submission status, uint32_t previous, uint32_t target) {
+    using Result = opd2515_coord::Submission;
+    // A bandwidth-only prediction can turn into a clock clamp in the lock.
+    return status == Result::ThermalFailed || (status == Result::Failed && previous != target);
+}
+
+struct GpuRecovery {
+    bool ok, keepAuto;
+};
+
+// Under a fresh HFI lock, make at most one attempt. A failed safety vote
+// can only be retried at the minimum OPP. A failed performance request
+// must never be followed by an increase, even if the normal fixed clock
+// is higher. A clean stop has no failed submission (nullptr).
+template<typename Send>
+inline GpuRecovery gpuRecoverVote(GpuDcvsState &st, const opd2515_coord::Submission *failure,
+        uint32_t confirmed, uint32_t fixed, uint32_t liveLimit, bool running, bool halted, Send send) {
+    using Result = opd2515_coord::Submission;
+    const uint32_t limit = gpuEffectiveLimit(st, liveLimit);
+    if (!running || !limit || !confirmed || confirmed > st.maxOpp) return {};
+    const bool clamp = failure && (*failure == Result::ThermalFailed || confirmed > limit);
+    if (halted && (!clamp || confirmed == 1u)) return {};
+    uint32_t level = clamp ? 1u : (fixed < limit ? fixed : limit);
+    if (failure && level > confirmed) level = confirmed;
+    if (!level || level > st.maxOpp) return {};
+    if (failure) {
+        st.curOpp = confirmed;
+        st.holdTicks = st.downStreak = 0;
+    }
+    if (!send(level)) return {};
+    if (failure) {
+        st.curOpp = level;
+        if (level != confirmed) ++st.changes;
+    }
+    return {true, clamp};
+}
+
 inline bool gpuDcvsSyncProfileGen(GpuDcvsState &st, uint32_t &lastGen, uint32_t curGen) {
     if (curGen == lastGen) return false;
     lastGen = curGen;
-    st.thermalCapOpp = st.maxOpp;
+    st.thermalCapOpp = st.pressureCapOpp = st.maxOpp;
     st.lastThermRiseMs = 0ULL;
     return true;
 }
@@ -1417,7 +1569,8 @@ inline uint32_t gpuDcvsStep(const uint32_t *oppMhz, GpuDcvsState &st,
                             uint8_t pressure, uint64_t nowMs, uint32_t targetUtilPct = 50u,
                             int32_t gpuPassiveDeciC = 1050, int32_t gpuCoolDeciC = 1000,
                             const uint32_t *pressureCapMhz = nullptr,
-                            uint32_t externalCapOpp = 0u, uint32_t leastMhz = 0u) {
+                            uint32_t externalCapOpp = 0u, uint32_t leastMhz = 0u,
+                            uint32_t coordinatedMhz = 0u) {
     if (spanNs == 0u || st.maxOpp < 1u) return st.curOpp;
     if (busyNs > spanNs) busyNs = spanNs;
     const uint64_t spanMs = (spanNs + 500000ULL) / 1000000ULL;
@@ -1470,14 +1623,22 @@ inline uint32_t gpuDcvsStep(const uint32_t *oppMhz, GpuDcvsState &st,
     }
     const uint64_t baseUtil = (targetUtilPct >= 25u && targetUtilPct <= 95u) ? targetUtilPct : 50u;
     const uint64_t util = (st.activeRender && baseUtil > 55u) ? 55ULL : baseUtil;
-    const uint64_t needMhz = (busyNs * curMhz * 100ULL) / (spanNs * util); // MHz for ~util% utilization
+    uint64_t needMhz = (busyNs * curMhz * 100ULL) / (spanNs * util);
+    uint64_t riseMhz = (needMhz * 11ULL) / 10ULL;
+    if (coordinatedMhz && active) {
+        // The 75% target already includes headroom. Keep the stronger Mini
+        // display request during input and sustained rendering.
+        if (!uiActive && !st.activeRender) needMhz = riseMhz = coordinatedMhz;
+        if (needMhz < coordinatedMhz) needMhz = coordinatedMhz;
+        if (riseMhz < coordinatedMhz) riseMhz = coordinatedMhz;
+    }
     const bool holdOpp2Floor = (st.curOpp == 2u && st.activeRender && fenceMoved && workMhz >= 65ULL);
 
     uint32_t want = st.curOpp;
     if (st.fullRunMs >= 50ULL || (uiActive && busyPct > 85u)) {
         want = st.maxOpp;
-    } else if (gpuOppForMhz(oppMhz, st.maxOpp, (needMhz * 11ULL) / 10ULL) > st.curOpp) {
-        uint32_t up = gpuOppForMhz(oppMhz, st.maxOpp, (needMhz * 11ULL) / 10ULL);
+    } else if (gpuOppForMhz(oppMhz, st.maxOpp, riseMhz) > st.curOpp) {
+        uint32_t up = gpuOppForMhz(oppMhz, st.maxOpp, riseMhz);
         // Non-touch anti-sawtooth: cap single-tick climb to +2 OPPs so 1-frame spikes don't jump to 1.22 GHz
         if (!uiActive && up > st.curOpp + 2u) up = st.curOpp + 2u;
         want = up;
@@ -1529,23 +1690,10 @@ inline uint32_t gpuDcvsStep(const uint32_t *oppMhz, GpuDcvsState &st,
             st.lastThermRiseMs = nowMs;
         }
     }
+    st.pressureCapOpp = gpuPressureLimit(oppMhz, st.maxOpp, pressure, pressureCapMhz);
     if (want > st.thermalCapOpp) want = st.thermalCapOpp;
     if (externalCapOpp >= 1u && externalCapOpp < want) want = externalCapOpp;
-
-    // Chassis / profile pressure cap (legacy default: p1<=795, p2<=646, p3<=403 MHz). A table may also have a limit for pressure 0.
-    if (pressure >= 1u || pressureCapMhz != nullptr) {
-        const uint8_t pidx = (pressure >= 3u) ? 3u : pressure;
-        const uint32_t capMhz = pressureCapMhz
-            ? pressureCapMhz[pidx]
-            : ((pidx >= 3u) ? 403u : (pidx == 2u) ? 646u : 795u);
-        if (capMhz > 0u) {
-            uint32_t pcap = 1u;
-            for (uint32_t k = 1u; k <= st.maxOpp; ++k) {
-                if (oppMhz[k] <= capMhz) pcap = k;
-            }
-            if (want > pcap) want = pcap;
-        }
-    }
+    if (want > st.pressureCapOpp) want = st.pressureCapOpp;
 
     if (want != st.curOpp) {
         st.holdTicks  = (want > st.curOpp) ? 1u : 0u;
@@ -1738,6 +1886,34 @@ struct DdrAutoState {
     uint16_t downStreak = 0u;
 };
 
+// One governor owner. A control generation is meaningful even when the
+// optional coordinated session is zero on both sides of an off/on.
+struct DdrLoop {
+    opd2515_coord::MemoryWindow window;
+    opd2515_coord::DdrRecovery recovery;
+    uint32_t generation;
+    bool begin(uint32_t sampled, uint32_t current, uint64_t session, DdrAutoState &st) {
+        if (sampled != current) return false;
+        if (current != generation) {
+            generation = current;
+            window = {};
+            recovery = {};
+            st = {};
+        }
+        if (window.epoch != session) {
+            window = {};
+            st.upStreak = 0u;
+            st.downStreak = 0u;
+        }
+        return true;
+    }
+};
+
+inline void ddrPairUnconfirmed(DdrAutoState &st) {
+    // Untrusted tier, but keep the ordinary load streak for the next retry.
+    st.state = -1;
+}
+
 inline uint32_t ddrAutoStep(const DdrAutoConfig &cfg,
                             DdrAutoState &st,
                             bool uiActive,
@@ -1871,12 +2047,77 @@ inline void ddrMultiTierSyncState(const DdrMultiTierConfig &cfg,
     }
 }
 
+// Acknowledging an idle repair during sustained demand does not count
+// as a change of workload. Never preserve a streak for a new policy.
+inline void ddrSyncAuto(DdrAutoState &st, bool multiTier, uint32_t current, bool unknown, bool repair) {
+    if (unknown) {
+        ddrPairUnconfirmed(st);
+        return;
+    }
+    const uint16_t rise = st.upStreak;
+    const bool keep = repair && st.state < 0 && current == 4800000u;
+    if (multiTier) ddrMultiTierSyncState(DdrMultiTierConfig{}, st, current);
+    else ddrAutoSyncState(DdrCpuAutoConfig{}, st, current);
+    if (keep) st.upStreak = rise;
+}
+
 inline uint32_t ddrMultiTierAcvMask(int8_t tier, uint32_t acvAutoMask) {
     return (tier >= 3) ? (acvAutoMask & 0xfu) : 0u;
 }
 
 inline bool ddrOffShouldRelease(uint32_t curKbps, uint32_t lowKbps = 4800000u) {
     return curKbps > lowKbps;
+}
+
+// Keep the existing Mini aggregate load thresholds in both policies.
+inline int8_t ddrLoadTier(const DdrMultiTierConfig &cfg, uint32_t busiestPerf, uint32_t busiestPrime,
+                          uint32_t sumBusyPm, uint32_t gpuBusyPct, bool uiActive, bool ufsActive,
+                          bool burstActive, bool &singleOnly) {
+    const uint32_t maxBusy = (busiestPerf >= busiestPrime) ? busiestPerf : busiestPrime;
+    const bool gpuActive   = (gpuBusyPct >= cfg.gpuDeferPct);
+
+    int8_t wantTier = 0;
+    singleOnly = false;
+    if (sumBusyPm >= cfg.tier3SumBusy || (burstActive && ufsActive && sumBusyPm >= cfg.tier2SumBusy)) {
+        wantTier = 3;
+    } else if ((gpuActive ? (sumBusyPm >= cfg.tier2SumBusy + 600u) : (sumBusyPm >= cfg.tier2SumBusy)) ||
+               (burstActive && sumBusyPm >= cfg.tier1SumBusy)) {
+        wantTier = 2;
+    } else if (ufsActive || sumBusyPm >= cfg.tier1SumBusy || (gpuActive && sumBusyPm >= 1000u)) {
+        wantTier = 1;
+    } else if (!gpuActive && !uiActive && maxBusy >= cfg.tier1SingleBusy) {
+        wantTier = 1;
+        singleOnly = true;
+    }
+    return wantTier;
+}
+
+// Quantize a cluster's last accepted SCMI request using Mini's own UI floor
+// and sustained hold points. Only aggregate load or an explicit override may
+// request the top ACV tier. Never use SM8750 register values or DDR frequencies.
+inline uint32_t clusterDdrTier(uint32_t domain, uint32_t mhz, uint32_t busyPm) {
+    // Match gGov.curMhz's rounding, including the 2361.6 MHz Perf hold.
+    if (!busyPm || mhz <= 1651u || domain >= kScmiMaxDomains) return 0u;
+    return mhz <= (kStockHoldKhz[domain] + 500u) / 1000u ? 1u : 2u;
+}
+
+inline uint32_t ddrCoordinated(const DdrMultiTierConfig &cfg, opd2515_coord::MemoryWindow &window,
+                               uint64_t session, uint64_t ms, uint32_t actualKbps,
+                               uint32_t perfMhz, uint32_t primeMhz, uint32_t busiestPerf,
+                               uint32_t busiestPrime, uint32_t sumBusyPm, const Opd2515GpuTelemetry &gpu,
+                               bool ui, bool storage, bool burst, bool forceHigh) {
+    bool single = false;
+    const uint32_t gpuBusy = gpu.up && gpu.gxOn && gpu.dcvsOn ? gpu.busyPct : 0u;
+    const uint32_t load = static_cast<uint32_t>(
+        ddrLoadTier(cfg, busiestPerf, busiestPrime, sumBusyPm, gpuBusy, ui, storage, burst, single));
+    const int8_t observed = ddrMultiTierForKbps(cfg, actualKbps);
+    const uint32_t current = observed > 0 ? static_cast<uint32_t>(observed) : 0u;
+    // Storage can bypass the rise interval only for its 9.6 GB/s floor.
+    // Aggregate demand in the same tick must qualify independently.
+    const uint32_t immediate = forceHigh ? 3u : storage ? 1u : 0u;
+    const uint32_t next = window.sample(session, ms, current,
+        clusterDdrTier(0, perfMhz, busiestPerf), clusterDdrTier(1, primeMhz, busiestPrime), load, immediate);
+    return next == current ? 0u : cfg.tierKbps[next];
 }
 
 inline uint32_t ddrAutoStepMultiTier(const DdrMultiTierConfig &cfg,
@@ -1894,23 +2135,9 @@ inline uint32_t ddrAutoStepMultiTier(const DdrMultiTierConfig &cfg,
         st.downStreak = 0u;
         return (st.state < 3) ? cfg.tierKbps[3] : 0u;
     }
-    const uint32_t maxBusy = (busiestPerf >= busiestPrime) ? busiestPerf : busiestPrime;
-    const bool gpuActive   = (gpuBusyPct >= cfg.gpuDeferPct);
-
-    int8_t wantTier = 0;
     bool singleOnly = false;
-    if (sumBusyPm >= cfg.tier3SumBusy || (burstActive && ufsActive && sumBusyPm >= cfg.tier2SumBusy)) {
-        wantTier = 3;
-    } else if ((gpuActive ? (sumBusyPm >= cfg.tier2SumBusy + 600u) : (sumBusyPm >= cfg.tier2SumBusy)) ||
-               (burstActive && sumBusyPm >= cfg.tier1SumBusy)) {
-        wantTier = 2;
-    } else if (ufsActive || sumBusyPm >= cfg.tier1SumBusy || (gpuActive && sumBusyPm >= 1000u)) {
-        wantTier = 1;
-    } else if (!gpuActive && !uiActive && maxBusy >= cfg.tier1SingleBusy) {
-        wantTier = 1;
-        singleOnly = true;
-    }
-
+    int8_t wantTier = ddrLoadTier(cfg, busiestPerf, busiestPrime, sumBusyPm, gpuBusyPct,
+                                  uiActive, ufsActive, burstActive, singleOnly);
     // UFS 4.0 Gear 5 P0 Data Integrity: immediately raise to >= 9.6 GB/s (Tier 1+) with 0 ticks lag,
     // and NEVER allow stepping below Tier 1 while ufsActive. When already ABOVE wantTier (>= Tier 1),
     // fall through so 16.5 -> 12.8 -> 9.6 GB/s step-down still proceeds cleanly even during periodic UFS I/O!
